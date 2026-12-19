@@ -35,6 +35,8 @@ ENTRANCE_ROOM_PRIORITY: Dict[str, int] = {
     "corridor": 3,
     "dining":   4,
     "verandah": 5,
+    "passage":  6,
+    "lobby":    2,
 }
 
 # Room types that are NEVER allowed to host the main entrance.
@@ -52,48 +54,37 @@ ENTRANCE_INELIGIBLE_TYPES = frozenset({
 })
 
 
-def _side_to_bearing_range(
-    side: str, facing: str
-) -> Tuple[float, float]:
+# Edges whose outward normal is within this many degrees of the requested side
+# can host the road frontage ...
+ROAD_EDGE_TOLERANCE_DEG = 60.0
+# ... but when some edges face the side more squarely, only those within this many
+# degrees of the best one are used (a flat road edge beats a slanted neighbour).
+ROAD_EDGE_FOCUS_DEG = 20.0
+MIN_FOCUSED_ROAD_LENGTH_M = 3.0
+
+# Door placed next to the car bay: gap to the bay and the wall kept free for a window.
+ENTRANCE_PARKING_CLEARANCE_M = 0.5
+MIN_WINDOW_RUN_M = 1.2
+
+_COMPASS_BEARING = {"north": 0.0, "east": 90.0, "south": 180.0, "west": 270.0}
+_SIDE_OFFSET = {"front": 0.0, "right": 90.0, "back": 180.0, "left": 270.0}
+_BEARING_COMPASS = {0: "north", 90: "east", 180: "south", 270: "west"}
+
+
+def access_facing(facing: str, side: str) -> str:
+    """Compass direction a plot side looks towards.
+
+    ``side`` is relative to ``facing`` ("front" is ``facing`` itself).  The planner
+    organises the house around the side the user enters from, so this is the
+    "facing" to hand it together with ``side="front"``.
     """
-    Map a logical side (front/back/left/right) to a bearing range
-    based on plot facing direction.
-
-    The 'front' side faces the road (facing direction).
-    """
-    # facing → bearing of the front side (direction the front faces)
-    facing_bearings = {
-        "north": 0,
-        "east": 90,
-        "south": 180,
-        "west": 270,
-    }
-    base = facing_bearings.get(facing, 0)
-
-    side_offsets = {
-        "front": 0,
-        "right": 90,
-        "back": 180,
-        "left": 270,
-    }
-    offset = side_offsets.get(side, 0)
-
-    center = (base + offset) % 360
-    # Accept edges within ±60° of the target bearing
-    lo = (center - 60) % 360
-    hi = (center + 60) % 360
-    return lo, hi
+    bearing = (_COMPASS_BEARING.get(facing, 0.0) + _SIDE_OFFSET.get(side, 0.0)) % 360.0
+    return _BEARING_COMPASS[int(round(bearing / 90.0) * 90) % 360]
 
 
-def _bearing_in_range(bearing: float, lo: float, hi: float) -> bool:
-    """Check if a bearing falls within [lo, hi], handling wrap-around."""
-    bearing = bearing % 360
-    if lo <= hi:
-        return lo <= bearing <= hi
-    else:
-        # Wraps around 360
-        return bearing >= lo or bearing <= hi
-
+def _angle_between(a: float, b: float) -> float:
+    d = abs(a - b) % 360.0
+    return min(d, 360.0 - d)
 
 
 def _road_side_boundary(
@@ -102,14 +93,18 @@ def _road_side_boundary(
     facing: str,
 ) -> Optional[LineString]:
     """
-    Return a merged LineString representing all boundary edges of
+    Return a merged LineString representing the boundary edges of
     inner_polygon that face the requested road side.
 
-    Uses true outward normal pointing away from inner_polygon.
+    Uses the true outward normal of every edge.  Edges within
+    ``ROAD_EDGE_TOLERANCE_DEG`` of the side qualify, but when some of them face it
+    more squarely only those within ``ROAD_EDGE_FOCUS_DEG`` of the best one are
+    kept (as long as they are long enough to hold an entrance), so a slanted
+    neighbour never steals the frontage from a flat road edge.
     Returns None if no suitable edges exist.
     """
-    lo, hi = _side_to_bearing_range(side, facing)
-    road_edges = []
+    center = (_COMPASS_BEARING.get(facing, 0.0) + _SIDE_OFFSET.get(side, 0.0)) % 360.0
+    scored = []
 
     for edge in polygon_edges(inner_polygon):
         coords = list(edge.coords)
@@ -127,15 +122,17 @@ def _road_side_boundary(
         probe = ShapelyPoint(mx + 0.05 * n1[0], my + 0.05 * n1[1])
         outward_n = n2 if inner_polygon.contains(probe) else n1
         outward_bearing = math.degrees(math.atan2(outward_n[0], outward_n[1])) % 360
+        deviation = _angle_between(outward_bearing, center)
+        if deviation <= ROAD_EDGE_TOLERANCE_DEG:
+            scored.append((deviation, seg_len, edge))
 
-        if _bearing_in_range(outward_bearing, lo, hi):
-            road_edges.append(edge)
-
-    if not road_edges:
+    if not scored:
         return None
 
-    merged = linemerge(road_edges)
-    return merged
+    best = min(dev for dev, _, _ in scored)
+    focused = [item for item in scored if item[0] <= best + ROAD_EDGE_FOCUS_DEG]
+    chosen = focused if sum(item[1] for item in focused) >= MIN_FOCUSED_ROAD_LENGTH_M else scored
+    return linemerge([item[2] for item in chosen])
 
 
 def _shared_road_length(
@@ -162,10 +159,14 @@ def _midpoint_on_shared_boundary(
     buffer_m: float = 0.05,
     entrance_width: float = 1.2,
     room_type: str = "",
+    toward: Optional[Polygon] = None,
 ) -> Optional[dict]:
     """
     Return the midpoint (or smart offset) of the shared boundary segment
     between room_poly and road_boundary, as {"x": ..., "y": ...}.
+
+    With ``toward`` (the car bay), the door sits at the end of the wall nearest to
+    it, so the car port and the entrance are side by side.
     """
     try:
         # Intersect room boundary with straight road sub-segments directly so buffer() corner stubs don't skew interpolation
@@ -200,6 +201,15 @@ def _midpoint_on_shared_boundary(
             return None
 
         L = contact.length
+        if toward is not None and not toward.is_empty:
+            # leave room for a window on the far side of the door
+            needed = entrance_width + 2 * ENTRANCE_PARKING_CLEARANCE_M + MIN_WINDOW_RUN_M
+            if L >= needed:
+                start, end = ShapelyPoint(contact.coords[0]), ShapelyPoint(contact.coords[-1])
+                dist = ENTRANCE_PARKING_CLEARANCE_M + entrance_width / 2.0
+                at = dist if start.distance(toward) <= end.distance(toward) else L - dist
+                mid = contact.interpolate(at)
+                return {"x": round(mid.x, 4), "y": round(mid.y, 4)}
         min_win_space = 0.30 + 0.60 + 0.30  # 1.20m: gap + min_win + end_clearance
         is_habitable = room_type.lower() in ("living", "dining", "bedroom", "foyer", "lobby")
         if is_habitable and L < (entrance_width + 2 * min_win_space) and L >= (entrance_width + min_win_space + 0.32):
@@ -219,6 +229,7 @@ def find_entrance_wall(
     side: str,
     facing: str,
     entrance_width: float = MAIN_ENTRANCE_WIDTH_M,
+    parking_polygons: Optional[List[Polygon]] = None,
 ) -> Optional[dict]:
     """
     Find the best room and wall segment for entrance placement.
@@ -267,8 +278,9 @@ def find_entrance_wall(
 
         priority = ENTRANCE_ROOM_PRIORITY.get(rtype)
         if priority is None:
-            # Unknown / unlisted room type — treat as lowest-priority eligible
-            priority = 99
+            # Only rooms a visitor can walk into may host the entrance; anything
+            # unlisted (pooja, balcony, ...) never opens onto the street.
+            continue
 
         eligible.append({
             "room_id": room_id,
@@ -296,8 +308,13 @@ def find_entrance_wall(
     best_room_poly = room_polygons[best["room_id"]]
 
     # ── Compute midpoint position on shared road boundary ─────────
+    toward = None
+    if parking_polygons:
+        # the nearest car bay, so the entrance and the car port sit together
+        toward = min(parking_polygons, key=lambda pk: pk.distance(best_room_poly))
     position = _midpoint_on_shared_boundary(
-        best_room_poly, road_boundary, entrance_width=entrance_width, room_type=best.get("room_type", "")
+        best_room_poly, road_boundary, entrance_width=entrance_width,
+        room_type=best.get("room_type", ""), toward=toward,
     )
     if position is None:
         logger.error(
@@ -382,9 +399,13 @@ def generate_entrance(
     side = entrance_config.get("side", "front")
     width = entrance_config.get("width", MAIN_ENTRANCE_WIDTH_M)
 
+    parking = [
+        poly for rid, poly in room_polygons.items()
+        if room_types.get(rid, "") == "parking" and not poly.is_empty
+    ]
     result = find_entrance_wall(
         inner_polygon, room_polygons, room_types,
-        side, facing, width,
+        side, facing, width, parking_polygons=parking,
     )
 
     if result is None:

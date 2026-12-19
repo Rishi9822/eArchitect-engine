@@ -87,7 +87,7 @@ from ..layout.constraints import (
     check_min_room_inscribed_circle,
 )
 
-from ..layout.entrance import generate_entrance
+from ..layout.entrance import access_facing, generate_entrance
 from ..layout.doors import generate_doors, _matches
 from ..layout.windows import generate_windows
 from ..layout.parking import generate_parking_entities, generate_parking_shutter_door
@@ -108,6 +108,15 @@ from ..api.errors import (
 
 logger = logging.getLogger(__name__)
 
+
+
+def _bay_opens_into_living(candidate: dict) -> bool:
+    """True when a door joins the car bay to the living room."""
+    types = {r.get("id"): r.get("type") for r in candidate.get("rooms", [])}
+    return any(
+        {types.get(d.get("from_room")), types.get(d.get("to_room"))} == {"parking", "living"}
+        for d in candidate.get("doors", [])
+    )
 
 def _poly_to_coords(poly) -> List[dict]:
     """Convert polygon exterior to list of {x, y} dicts."""
@@ -328,6 +337,9 @@ def _process_single_candidate(
     """
     cand_start = time.perf_counter()
     timings: Dict[str, float] = {}
+    # The house is organised around the side the user enters from; the car bay
+    # belongs on that same side, next to the door.
+    access = access_facing(facing, entrance_config.get("side", "front"))
     spaciousness = preferences.get("spaciousness")
 
     zone_polygons = candidate_result["zone_polygons"]
@@ -566,7 +578,7 @@ def _process_single_candidate(
 
     # ── Parking ──────────────────────────────────────────────────
     parking_entities = generate_parking_entities(
-        room_polygons, room_types, envelope_poly, facing, road_side,
+        room_polygons, room_types, envelope_poly, access, "front",
     )
 
     # Exterior shutter doors for parking entities
@@ -577,8 +589,8 @@ def _process_single_candidate(
                 shutter_door = generate_parking_shutter_door(
                     parking_poly=p_poly,
                     inner_polygon=envelope_poly,
-                    road_side=road_side,
-                    facing=facing,
+                    road_side="front",
+                    facing=access,
                     room_id=p["room_id"],
                     door_id=f"D{len(doors_raw) + 1:03d}",
                 )
@@ -1312,8 +1324,8 @@ def generate_layout_response(
             specs=attempt_specs,
             candidate_count=request.candidate_count,
             seed=request.seed,
-            facing=request.plot.facing,
-            road_side=request.plot.road_side,
+            facing=access_facing(request.plot.facing, entrance_config.get("side", "front")),
+            road_side="front",
             entrance_width=float(entrance_config["width"]),
             planning_budget_s=budget_s,
             allow_fallback=fallback,
@@ -1398,6 +1410,16 @@ def generate_layout_response(
             failure_codes=dict(sorted(failure_counts.items(), key=lambda kv: -kv[1])[:8]),
         )
     candidates_to_rank = valid_candidates if valid_candidates else processed_candidates
+    if preferences.get("parking"):
+        # Parking was asked for: an option without a car bay is only worth showing
+        # when no option has one.
+        with_parking = [c for c in candidates_to_rank if c.get("parking")]
+        if with_parking:
+            candidates_to_rank = with_parking
+            # ...and the car bay should open straight into the living room.
+            living_bay = [c for c in with_parking if _bay_opens_into_living(c)]
+            if len(living_bay) >= 2:
+                candidates_to_rank = living_bay
     ranked = rank_candidates(
         candidates_to_rank,
         target_count=request.candidate_count,

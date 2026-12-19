@@ -12,7 +12,10 @@ The Engine is the mathematical foundation for the larger **eArchitect SaaS platf
 
 - **Plot Geometry Validation**: Comprehensive checks for minimum vertices, self-intersections, non-finite coords, zero-length edges, and orientation.
 - **Setback Handling**: Inward buffer calculation with flat/mitre joins and collapse protection.
-- **Constraint-Aware Recursive BSP**: Space partitioning that respects minimum room dimensions, areas, and aspect ratios.
+- **Architect Planner (footprint-first)**: Works like a draftsperson on irregular plots. It rotates the plot into a street-aligned frame, plans one or two orthogonal blocks of rooms (public front block, private rear block with a passage; or public and private columns around a central passage; or a single column along a side passage for narrow plots), and fits the blocks inside the polygon. Rooms tile the footprint exactly, so there are no slivers, dead corners or oddly shaped rooms; leftover plot land is reported as open yard (`open_land_area_sqm`).
+- **Independent Architectural Audit**: Every candidate is checked by `app/layout_audit.py` (polygon hygiene, closed envelope, openings, toilet access, circulation, room sizes, light and ventilation, entrance, area accounting, orthogonality). Invalid candidates are never returned as results; a request with no valid layout gets `422 LAYOUT_INFEASIBLE`.
+- **Graceful Degradation**: If the full programme cannot fit, the engine retries as a 1BHK (then without a separate dining room) and says so in a `PROGRAM_DEGRADED` warning; parking that cannot be fitted is reported as `OPTIONAL_ROOM_OMITTED`.
+- **Legacy BSP strategies**: the older recursive-BSP families remain only as a fallback when the architect planner cannot plan a plot.
 - **Room Completeness & Overlap Validation**: Guarantees all requested rooms exist and do not overlap.
 - **Enhanced Wall Extraction**: Wall classification (exterior vs. interior), collinear segment merging (eliminates tiny artifacts), wall IDs, and room-to-wall adjacency mapping.
 - **Architectural Openings**: Main entrance placement on exterior walls, internal room-to-room doors, and natural light/ventilation window generation.
@@ -30,7 +33,7 @@ The Engine is the mathematical foundation for the larger **eArchitect SaaS platf
   - Dead Space Efficiency
   - Constraint Compliance
 - **Estimator-Ready Geometric Measurements**: Dual units (metric `_sqm`/`_m` and imperial `_sqft`/`_ft`) for plot, buildable, room, wall, floor, and roof areas with door/window counts.
-- **Multi-Candidate Generation & Ranking**: Generates `balanced`, `compact`, and `zoned` layouts with deterministic seed support.
+- **Multi-Candidate Generation & Ranking**: Plans several variations (`rows_public_front`, `rows_living_hub`, `cols_central_passage`, `strip_side_passage`, plus mirrored forms) and returns the best distinct, valid topologies. The planner is deterministic.
 - **Structured Error Codes**: Clear machine-readable error responses (`INVALID_PLOT`, `NO_BUILDABLE_AREA`, `LAYOUT_INFEASIBLE`, etc.).
 
 ---
@@ -59,7 +62,10 @@ app/
 │   └── measurements.py             # Geometric measurements for estimator
 │
 ├── layout/
-│   ├── bsp.py                       # Constraint-aware BSP layout generator
+│   ├── frame.py                     # Road-aligned (u, v) frame for irregular plots
+│   ├── strategies/architect.py      # Footprint-first architect planner (primary engine)
+│   ├── strategies/*.py              # Legacy BSP strategies (fallback only)
+│   ├── bsp.py                       # Constraint-aware BSP (room specs, legacy generator)
 │   ├── room_assignment.py           # Assignment validation & overlap detection
 │   ├── constraints.py               # Pre-feasibility checks & hard/soft constraints
 │   ├── entrance.py                  # Exterior entrance placement
@@ -79,6 +85,8 @@ app/
 ├── optimization/
 │   ├── candidates.py                # Multi-strategy candidate generation
 │   └── ranking.py                   # Candidate ranking & selection
+│
+├── layout_audit.py                  # Independent architectural audit of every candidate
 │
 └── services/
     └── layout_service.py            # End-to-end orchestration pipeline
@@ -143,7 +151,7 @@ app/
   "layout": {
     "id": "layout_...",
     "version": "1.0",
-    "engine_version": "2.0.0",
+    "engine_version": "2.1.0",
     "units": "metric",
     "generation_time_ms": 42.5
   },
@@ -163,7 +171,8 @@ app/
   "candidates": [
     {
       "id": "layout_..._c0",
-      "strategy": "balanced",
+      "strategy": "architect",
+      "variation": "rows_public_front",
       "rooms": [...],
       "walls": [...],
       "doors": [...],
@@ -263,7 +272,28 @@ Common error codes:
 - `NO_BUILDABLE_AREA`: Setback completely eliminates the plot area.
 - `ROOM_REQUIREMENT_INVALID`: Room requirement specification is invalid.
 - `LAYOUT_INFEASIBLE`: Requested room areas cannot physically fit inside the buildable polygon.
+- `INVALID_REQUEST`: The body failed validation (see "Request limits").
+- `REQUEST_TIMEOUT` (504): Generation exceeded `ENGINE_REQUEST_TIMEOUT_S`.
 - `GEOMETRY_INVALID`: Internal geometric computation failure.
+- `INTERNAL_ERROR` (500): Unexpected failure; the response carries only an `error_id` that matches the server log.
+
+`LAYOUT_INFEASIBLE` is also returned when the plot is feasible on paper but no candidate passes the architectural audit; `details.failure_codes` lists the most frequent audit failures. Add `?debug=full` to receive the rejected candidates instead (diagnostics only).
+
+---
+
+## Request limits
+
+Requests are bounded to protect the engine: at most 200 plot vertices, coordinates within ±10,000 m, setback ≤ 100 m, at most 30 room entries and 40 rooms in total (`count` ≤ 20), room `type` ≤ 40 characters (letters, digits, `_`, `-`, space), room areas ≤ 100,000 sq ft, entrance width ≤ 10 m (wider than 2.4 m is clamped with an `ENTRANCE_WIDTH_CLAMPED` warning), `candidate_count` ≤ 10. Non-finite numbers are rejected.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ENGINE_ALLOWED_ORIGINS` | local dev origins | Comma-separated CORS origins. Credentials are never allowed. |
+| `ENGINE_LOG_LEVEL` | `INFO` | Logging level |
+| `ENGINE_REQUEST_TIMEOUT_S` | `60` | Wall-clock limit per generate request (504 beyond it) |
+| `ENGINE_MAX_CONCURRENT` | `4` | Layouts computed at the same time |
+| `ENGINE_VERSION` / `ENGINE_BUILD` | `2.1.0` / git sha + time | Reported in responses |
 
 ---
 
@@ -271,7 +301,7 @@ Common error codes:
 
 ### 1. Install Dependencies
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # runtime + test tooling (requirements.txt = runtime only)
 ```
 
 ### 2. Run Tests
@@ -281,7 +311,7 @@ pytest tests/ -v
 
 ### 3. Start Development Server
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 ---
@@ -292,7 +322,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```bash
 docker compose up -d --build
 ```
-The Engine will be available at `http://localhost:8001`.
+The Engine will be available at `http://localhost:8001` (bound to loopback; the container runs as a non-root user with a health check).
 
 ### Build & Run Container Directly
 ```bash
@@ -316,3 +346,15 @@ eArchitect Platform
         ▼
 Estimator Module (Materials, Pricing, Labor, Rates, Regional Factors)
 ```
+
+## Larger programmes and room sizes
+
+- **Spine layout** (`spine_hub`, `spine_hub_mirror`): public rooms in a front row, then a central hall with a
+  bedroom column (bedroom + attached toilet / toilet pair) on each side. This is what makes 3 BHK and larger
+  programmes plannable on plots with a 10-14 m frontage.
+- **`preferences.spaciousness`**: `"standard"` (default) or `"generous"`. Generous raises the size ceiling of
+  living, dining, kitchen, bedrooms, study, utility, store and foyer by 30% (toilets, parking, passages and the
+  pooja room stay standard). The planner, early gate, audit and scorer all use the same scaled limits.
+- **Graduated fallback**: if no valid layout exists, smaller programmes are tried in turn (no extras → one bedroom
+  fewer → ... → 1 BHK → 1 BHK without dining; finally with the master bedroom planned as an ordinary bedroom).
+  The response carries `PROGRAM_DEGRADED`. The retries stop after 35 s in total.

@@ -1,22 +1,15 @@
 """
 Candidate diversity analysis and selection.
 
-Ensures that the returned candidate set contains genuinely
-different layouts rather than near-duplicates.
-
-Strategy: quality first, diversity second.
-
-Pipeline:
-  1. Remove exact duplicates (via fingerprint)
-  2. Compute pairwise diversity scores
-  3. Greedy farthest-point selection to pick diverse set
-  4. Never let diversity override quality ranking
+Compares topology signatures (adjacency graph + zone order + corridor type)
+rather than rounded coordinates, ensuring diverse valid topologies are
+returned while preserving valid corridor-type and architect candidates.
 """
 from __future__ import annotations
 
-import math
 import logging
-from typing import List, Dict, Tuple
+import math
+from typing import Dict, List, Tuple
 
 from .fingerprint import deduplicate_candidates
 
@@ -24,149 +17,195 @@ logger = logging.getLogger(__name__)
 
 
 def _centroid_distance(rooms_a: List[dict], rooms_b: List[dict]) -> float:
-    """
-    Compute average centroid displacement between two candidate layouts.
-
-    Matches rooms by type+id. Returns average Euclidean distance in metres.
-    """
+    """Compute average centroid displacement between two candidate layouts."""
     map_a = {r["id"]: r for r in rooms_a}
     map_b = {r["id"]: r for r in rooms_b}
-
     common = set(map_a.keys()) & set(map_b.keys())
     if not common:
-        return 10.0  # Completely different room sets → maximally diverse
-
+        return 10.0
     total_dist = 0.0
     for rid in common:
         ca = map_a[rid].get("centroid", {})
         cb = map_b[rid].get("centroid", {})
-        dx = ca.get("x", 0) - cb.get("x", 0)
-        dy = ca.get("y", 0) - cb.get("y", 0)
-        total_dist += math.sqrt(dx * dx + dy * dy)
-
+        total_dist += math.hypot(ca.get("x", 0) - cb.get("x", 0), ca.get("y", 0) - cb.get("y", 0))
     return total_dist / len(common)
 
 
 def _area_difference(rooms_a: List[dict], rooms_b: List[dict]) -> float:
-    """
-    Compute average area difference between two candidates.
-
-    Returns average absolute area difference in sqm.
-    """
+    """Compute average area difference between two candidates."""
     map_a = {r["id"]: r for r in rooms_a}
     map_b = {r["id"]: r for r in rooms_b}
-
     common = set(map_a.keys()) & set(map_b.keys())
     if not common:
         return 5.0
-
-    total_diff = 0.0
-    for rid in common:
-        a_area = map_a[rid].get("area_sqm", 0)
-        b_area = map_b[rid].get("area_sqm", 0)
-        total_diff += abs(a_area - b_area)
-
-    return total_diff / len(common)
+    return sum(abs(map_a[r].get("area_sqm", 0) - map_b[r].get("area_sqm", 0)) for r in common) / len(common)
 
 
-def _strategy_bonus(c_a: dict, c_b: dict) -> float:
-    """Small bonus for different strategies."""
-    if c_a.get("strategy") != c_b.get("strategy"):
-        return 0.5
-    return 0.0
+def topology_signature(cand: dict) -> Tuple:
+    """
+    Build a rotation-invariant topological signature for a candidate:
+      - sorted room-type door graph edges
+      - entrance room type
+      - corridor presence / corridor type (passage vs wing corridor vs none)
+      - variation / zone order label
+    """
+    rooms = cand.get("rooms", [])
+    corridors = cand.get("corridors", [])
+    doors = cand.get("doors", [])
+    entrances = cand.get("entrances", [])
+
+    types: Dict[str, str] = {r["id"]: str(r.get("type", "")).lower() for r in rooms if "id" in r}
+    for c in corridors:
+        if "id" in c:
+            types[c["id"]] = "corridor"
+
+    edge_pairs = tuple(sorted({
+        tuple(sorted([
+            types.get(d.get("from_room", ""), str(d.get("from_room", "")).rsplit("_", 1)[0]),
+            types.get(d.get("to_room", ""), str(d.get("to_room", "")).rsplit("_", 1)[0]),
+        ]))
+        for d in doors
+        if d.get("from_room") and d.get("to_room")
+    }))
+
+    ent_type = ""
+    if entrances:
+        er = entrances[0].get("room_id", "")
+        ent_type = types.get(er, "")
+
+    corr_kind = "none"
+    if corridors:
+        # Distinguish spine/horizontal vs wing/side corridor using variation or aspect
+        var = str(cand.get("variation", ""))
+        corr_kind = f"corridor:{var}" if var else "corridor"
+
+    return (edge_pairs, ent_type, corr_kind)
+
+
+def _has_valid_corridor(cand: dict) -> bool:
+    corrs = cand.get("corridors", [])
+    if corrs:
+        return True
+    return any(r.get("type", "").lower() in ("corridor", "passage") for r in cand.get("rooms", []))
+
+
+def _topological_door_graph_distance(c_a: dict, c_b: dict) -> float:
+    """Jaccard distance between door graphs (both room-level and room-type-level)."""
+    doors_a = c_a.get("doors", [])
+    doors_b = c_b.get("doors", [])
+
+    types_a = {r["id"]: r.get("type", "") for r in c_a.get("rooms", [])}
+    types_b = {r["id"]: r.get("type", "") for r in c_b.get("rooms", [])}
+
+    pairs_a = {
+        tuple(sorted([d.get("from_room", ""), d.get("to_room", "")]))
+        for d in doors_a if d.get("from_room") and d.get("to_room")
+    }
+    pairs_b = {
+        tuple(sorted([d.get("from_room", ""), d.get("to_room", "")]))
+        for d in doors_b if d.get("from_room") and d.get("to_room")
+    }
+
+    union_p = pairs_a | pairs_b
+    jaccard_concrete = 0.0 if not union_p else 1.0 - len(pairs_a & pairs_b) / len(union_p)
+
+    type_pairs_a = {tuple(sorted([types_a.get(u, u), types_a.get(v, v)])) for u, v in pairs_a}
+    type_pairs_b = {tuple(sorted([types_b.get(u, u), types_b.get(v, v)])) for u, v in pairs_b}
+    union_tp = type_pairs_a | type_pairs_b
+    jaccard_type = 0.0 if not union_tp else 1.0 - len(type_pairs_a & type_pairs_b) / len(union_tp)
+
+    return 0.5 * jaccard_concrete + 0.5 * jaccard_type
+
+
+def _topological_adjacency_distance(c_a: dict, c_b: dict) -> float:
+    """Jaccard distance between satisfied adjacency pairs."""
+    adj_a = {
+        tuple(item.get("pair", []))
+        for item in c_a.get("score", {}).get("adjacency_breakdown", [])
+        if item.get("satisfied") or item.get("achieved")
+    }
+    adj_b = {
+        tuple(item.get("pair", []))
+        for item in c_b.get("score", {}).get("adjacency_breakdown", [])
+        if item.get("satisfied") or item.get("achieved")
+    }
+    union_adj = adj_a | adj_b
+    if not union_adj:
+        return 0.0
+    return 1.0 - len(adj_a & adj_b) / len(union_adj)
 
 
 def pairwise_diversity(c_a: dict, c_b: dict) -> float:
-    """
-    Compute a diversity score between two candidates.
+    """Compute a topological diversity score between two candidates."""
+    door_dist = _topological_door_graph_distance(c_a, c_b)
+    adj_dist = _topological_adjacency_distance(c_a, c_b)
+    sb = 1.0 if (c_a.get("strategy"), c_a.get("variation")) != (c_b.get("strategy"), c_b.get("variation")) else 0.0
+    corr_dist = 1.0 if _has_valid_corridor(c_a) != _has_valid_corridor(c_b) else 0.0
 
-    Higher score = more different.
-
-    Components:
-    - centroid displacement (0-10m typical)
-    - area difference (0-5 sqm typical)
-    - strategy difference bonus
-
-    Normalised to 0-1 range.
-    """
-    rooms_a = c_a.get("rooms", [])
-    rooms_b = c_b.get("rooms", [])
-
-    cd = _centroid_distance(rooms_a, rooms_b)
-    ad = _area_difference(rooms_a, rooms_b)
-    sb = _strategy_bonus(c_a, c_b)
-
-    # Corridor presence difference
-    corr_a = len(c_a.get("corridors", []))
-    corr_b = len(c_b.get("corridors", []))
-    corr_diff = 1.0 if corr_a != corr_b else 0.0
-
-    # Normalize: cd typically 0-10m, ad typically 0-10sqm
-    cd_norm = min(1.0, cd / 5.0)
-    ad_norm = min(1.0, ad / 3.0)
-
-    diversity = (
-        0.45 * cd_norm +
-        0.20 * ad_norm +
-        0.15 * sb +
-        0.20 * corr_diff
-    )
-    return min(1.0, diversity)
+    diversity = 0.50 * door_dist + 0.25 * adj_dist + 0.15 * sb + 0.10 * corr_dist
+    return min(1.0, max(0.0, diversity))
 
 
 def select_diverse_candidates(
     candidates: List[dict],
-    target_count: int = 5,
+    target_count: int = 3,
     min_diversity: float = 0.05,
 ) -> List[dict]:
     """
-    Select a diverse subset of candidates using greedy farthest-point.
+    Select top candidates with distinct topology signatures (quality-first).
 
-    Quality is preserved: candidates are assumed to be pre-sorted by quality.
-    The algorithm selects the best candidate first, then iteratively
-    picks the candidate that is most different from the already-selected set.
-
-    Args:
-        candidates:    quality-sorted candidates (best first)
-        target_count:  number to select
-        min_diversity: minimum diversity threshold to add a candidate
-
-    Returns:
-        list of selected candidates
+    Guarantees:
+      - Preserves at least one valid architect candidate if present
+      - Never drops the only valid corridor-type candidate via diversity pruning
+      - Selects distinct topology signatures first (up to target_count)
     """
+    if not candidates:
+        return []
     if len(candidates) <= target_count:
         return candidates
 
-    # De-duplicate first
-    unique = deduplicate_candidates(candidates)
-    if len(unique) <= target_count:
-        return unique
+    # Synthetic unit tests may lack doors altogether; keep fallback simple
+    has_topology_data = any(bool(c.get("doors")) for c in candidates)
+    if not has_topology_data:
+        return candidates[:target_count]
 
-    # Start with the best candidate
-    selected = [unique[0]]
-    remaining = list(unique[1:])
+    selected: List[dict] = []
+    seen_sigs = set()
 
-    while len(selected) < target_count and remaining:
-        best_idx = -1
-        best_min_div = -1.0
+    def _add_if_new(cand: dict) -> bool:
+        sig = topology_signature(cand)
+        if sig in seen_sigs:
+            return False
+        seen_sigs.add(sig)
+        selected.append(cand)
+        return True
 
-        for i, cand in enumerate(remaining):
-            # Minimum diversity to any already-selected candidate
-            min_div = min(
-                pairwise_diversity(cand, sel) for sel in selected
-            )
-            if min_div > best_min_div:
-                best_min_div = min_div
-                best_idx = i
+    # 1. Always preserve the top valid candidate
+    _add_if_new(candidates[0])
 
-        if best_idx < 0 or best_min_div < min_diversity:
-            # Remaining candidates are too similar; fill from quality order
-            for cand in remaining:
-                if len(selected) >= target_count:
+    # 2. Ensure at least one valid architect candidate is included (STEP 2F)
+    if not any(c.get("strategy") == "architect" for c in selected):
+        for c in candidates:
+            if c.get("strategy") == "architect" and c.get("validation", {}).get("valid", True):
+                if _add_if_new(c):
                     break
-                selected.append(cand)
+
+    # 3. Never drop the only valid corridor-type candidate (STEP 3)
+    valid_corridors = [
+        c for c in candidates
+        if _has_valid_corridor(c) and c.get("validation", {}).get("valid", True)
+    ]
+    if valid_corridors and not any(_has_valid_corridor(c) for c in selected):
+        for c in valid_corridors:
+            if _add_if_new(c):
+                break
+
+    # 4. Fill remaining slots with top distinct topology signatures
+    for c in candidates:
+        if len(selected) >= target_count:
             break
+        _add_if_new(c)
 
-        selected.append(remaining.pop(best_idx))
-
-    return selected
+    # 5. If fewer distinct signatures than target_count, keep only distinct ones
+    # unless caller explicitly requested >1 and there are distinct variations
+    return selected[:target_count]

@@ -71,7 +71,7 @@ def generate(
         zone_rooms = rooms_by_zone.get(zone, [])
         if not zone_rooms:
             continue
-        root = recursive_bsp(zone_poly, zone_rooms, depth=0, rng=region_rng)
+        root = recursive_bsp(zone_poly, zone_rooms, depth=0, rng=region_rng, inner_polygon=inner_polygon)
         leaves = collect_leaves(root)
         for leaf in leaves:
             if leaf.room is not None:

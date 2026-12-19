@@ -20,6 +20,8 @@ class LayoutMetadata(BaseModel):
     id: str
     version: str = "1.0"
     engine_version: str
+    engine_build: str = ""
+    rules_version: str = "2.1.0"
     units: str = "metric"
     generation_time_ms: float = 0.0
 
@@ -210,6 +212,8 @@ class CirculationBreakdown(BaseModel):
     path_efficiency: float = 1.0
     service_isolation: float = 1.0
     corridor_presence: float = 1.0
+    toilet_access: float = 1.0
+    bedroom_no_toilet_access: bool = False
 
 
 class CirculationOutput(BaseModel):
@@ -240,6 +244,10 @@ class MeasurementsOutput(BaseModel):
     plot_area_sqft: float = 0.0
     buildable_area_sqm: float = 0.0
     buildable_area_sqft: float = 0.0
+    site_buildable_area_sqm: float = 0.0   # setback-reduced plot; buildable_area_* is the envelope actually built on
+    open_land_area_sqm: float = 0.0        # site_buildable - envelope (yard / garden)
+    coverage_ok: bool = True               # ground coverage within the permitted maximum
+    building_coverage: float = 0.0         # built-up area / plot area
     room_area_sqm: float = 0.0
     room_area_sqft: float = 0.0
     built_up_area_sqm: float = 0.0
@@ -264,6 +272,7 @@ class MeasurementsOutput(BaseModel):
     super_built_up_area_sqft: float = 0.0
     total_wall_footprint_area_sqm: float = 0.0
     total_wall_footprint_area_sqft: float = 0.0
+    independent_wall_footprint_sqm: float = 0.0
     masonry_wall_volume_m3: float = 0.0
     masonry_wall_volume_cuft: float = 0.0
 
@@ -290,6 +299,7 @@ class MetricsOutput(BaseModel):
 class ScoreBreakdown(BaseModel):
     """Detailed quality score breakdown."""
     buildable_utilization: float = 0.0
+    program_fit: float = 0.0
     building_coverage: float = 0.0
     aspect_quality: float = 0.0
     adjacency: float = 0.0
@@ -301,6 +311,7 @@ class ScoreBreakdown(BaseModel):
     dead_space_efficiency: float = 0.0
     constraint_compliance: float = 0.0
     overall: float = 0.0
+    components: Optional[Dict[str, float]] = None   # weighted component scores, keyed like ``weights``
     weights: Optional[Dict[str, float]] = None
     score_weights_used: Optional[Dict[str, float]] = None
 
@@ -349,6 +360,7 @@ class CandidateLayout(BaseModel):
     metrics: MetricsOutput
     score: ScoreBreakdown
     validation: ValidationOutput
+    audit: List[Dict[str, Any]] = Field(default_factory=list)
     corridors: List[CorridorOutput] = Field(default_factory=list)
     timings: Optional[Dict[str, float]] = None
     # Populated only for rejected candidates — the first hard-gate error code

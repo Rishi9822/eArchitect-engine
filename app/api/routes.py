@@ -11,15 +11,23 @@ Backward compatibility:
 """
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
+import uuid
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Request
+import anyio
+from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
-from ..config import ENGINE_VERSION, ENGINE_NAME
+from ..config import (
+    ENGINE_VERSION, ENGINE_BUILD, RULES_VERSION, ENGINE_NAME,
+    MAX_CONCURRENT_LAYOUTS, REQUEST_TIMEOUT_S,
+)
 from ..models.input_models import GenerateLayoutRequest
 from ..services.layout_service import generate_layout_response
-from .errors import EngineError
+from .errors import EngineError, RequestTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -42,39 +50,85 @@ def version_v1():
     return {
         "service": ENGINE_NAME,
         "version": ENGINE_VERSION,
+        "engine_build": ENGINE_BUILD,
+        "rules_version": RULES_VERSION,
         "api_version": "v1",
     }
+
+
+_generation_limiter: Optional[anyio.CapacityLimiter] = None
+
+
+def _get_limiter() -> anyio.CapacityLimiter:
+    """Created lazily: a CapacityLimiter needs a running event loop."""
+    global _generation_limiter
+    if _generation_limiter is None:
+        _generation_limiter = anyio.CapacityLimiter(MAX_CONCURRENT_LAYOUTS)
+    return _generation_limiter
+
+
+async def _run_generation(request: GenerateLayoutRequest, debug: Optional[str]):
+    """Run the (CPU-bound) generator off the event loop with a wall-clock limit.
+
+    * a capacity limiter bounds how many layouts are computed at once;
+    * the request fails with 504 after ``REQUEST_TIMEOUT_S`` instead of hanging;
+    * unexpected errors are logged with an id and reported without internals.
+    """
+    try:
+        return await asyncio.wait_for(
+            anyio.to_thread.run_sync(
+                functools.partial(generate_layout_response, request, debug=debug),
+                limiter=_get_limiter(),
+            ),
+            timeout=REQUEST_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError:
+        logger.error("Layout generation exceeded %.0fs", REQUEST_TIMEOUT_S)
+        return JSONResponse(
+            status_code=504,
+            content=RequestTimeoutError(
+                f"Layout generation exceeded the {REQUEST_TIMEOUT_S:.0f}s limit; "
+                "try a simpler plot or fewer rooms."
+            ).to_response(),
+        )
+    except EngineError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_response())
+    except Exception:
+        error_id = uuid.uuid4().hex[:12]
+        logger.exception("Unhandled error in layout generation (error_id=%s)", error_id)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error_code": "INTERNAL_ERROR",
+                "message": "The geometry engine could not process this request.",
+                "details": {"error_id": error_id},
+            },
+        )
 
 
 @v1_router.post(
     "/layouts/generate",
     tags=["layout"],
-    summary="Generate floor plan layout using BSP",
+    summary="Generate floor plan layouts for an irregular plot",
     description=(
-        "Accepts an irregular plot polygon, room requirements, entrance config, "
+        "Accepts a plot polygon, room requirements, entrance config, "
         "and user preferences.  Returns validated architectural floor-plan geometry "
-        "with measurements, quality scores, and candidate ranking."
+        "with measurements, quality scores, and candidate ranking.  "
+        "Responds 422 LAYOUT_INFEASIBLE when no layout passes the architectural audit."
     ),
 )
-def generate_layout_v1(request: GenerateLayoutRequest):
+async def generate_layout_v1(
+    request: GenerateLayoutRequest,
+    debug: Optional[Literal["full"]] = Query(default=None),
+):
     """Generate one or more layout candidates."""
-    try:
-        return generate_layout_response(request)
-    except EngineError as exc:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=exc.to_response(),
-        )
-    except Exception as exc:
-        logger.exception("Unhandled error in layout generation")
-        return JSONResponse(
-            status_code=500,
-            content={
-                "error_code": "INTERNAL_ERROR",
-                "message": f"Geometry engine error: {str(exc)}",
-                "details": {},
-            },
-        )
+    return await _run_generation(request, debug)
+
+
+# Singular alias kept for clients that call /layout/generate.
+v1_router.add_api_route(
+    "/layout/generate", generate_layout_v1, methods=["POST"], include_in_schema=False,
+)
 
 
 # ─────────────────────────────────────────────
@@ -90,6 +144,9 @@ compat_router = APIRouter(tags=["layout-compat"])
     summary="Generate floor plan layout (backward-compatible)",
     description="Backward-compatible alias for POST /api/v1/layouts/generate",
 )
-def generate_layout_compat(request: GenerateLayoutRequest):
+async def generate_layout_compat(
+    request: GenerateLayoutRequest,
+    debug: Optional[Literal["full"]] = Query(default=None),
+):
     """Backward-compatible endpoint — delegates to v1."""
-    return generate_layout_v1(request)
+    return await _run_generation(request, debug)

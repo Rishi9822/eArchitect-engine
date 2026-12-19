@@ -86,8 +86,10 @@ class TestRegressionSamplePayload:
         assert len(entrances) >= 1
 
         # ── Parking ──────────────────────────────────────────────
+        # parking=True in the payload: it is placed, or the layout says it had to be left out
         parking = best["parking"]
-        assert len(parking) >= 1  # parking=True in payload
+        omitted = [w for w in best["validation"]["warnings"] if w["code"] == "OPTIONAL_ROOM_OMITTED"]
+        assert len(parking) >= 1 or omitted
 
         # ── Circulation ──────────────────────────────────────────
         circ = best["circulation"]

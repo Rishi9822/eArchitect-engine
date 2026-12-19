@@ -12,6 +12,7 @@ API endpoints:
 from __future__ import annotations
 
 import logging
+import os
 
 import uvicorn
 from fastapi import FastAPI
@@ -19,7 +20,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import ENGINE_NAME, ENGINE_VERSION, LOG_LEVEL, get_allowed_origins
 from .api.routes import v1_router, compat_router
-from .api.errors import EngineError, engine_error_handler
+from fastapi.exceptions import RequestValidationError
+
+from .api.errors import EngineError, engine_error_handler, validation_error_handler
 
 # ─────────────────────────────────────────────
 # LOGGING
@@ -39,8 +42,8 @@ app = FastAPI(
     title=ENGINE_NAME,
     description=(
         "Computational geometry backend for AI-Based Automated Floor Plan Generation. "
-        "Implements Recursive Binary Space Partitioning (BSP) to generate "
-        "architectural floor plans from irregular plot polygons. "
+        "Plans street-aligned, orthogonal houses (footprint-first) on irregular "
+        "plot polygons and audits every layout against architectural rules. "
         "Returns validated geometry, measurements, and quality scores. "
         "NO frontend UI, NO material pricing, NO estimator logic."
     ),
@@ -51,13 +54,15 @@ app = FastAPI(
 # CORS
 # ─────────────────────────────────────────────
 
+# The engine is stateless and uses no cookies, so credentials are never allowed:
+# that keeps a wildcard origin (if an operator opts into one) harmless.
 origins = get_allowed_origins()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 # ─────────────────────────────────────────────
@@ -65,6 +70,7 @@ app.add_middleware(
 # ─────────────────────────────────────────────
 
 app.add_exception_handler(EngineError, engine_error_handler)
+app.add_exception_handler(RequestValidationError, validation_error_handler)
 
 # ─────────────────────────────────────────────
 # ROUTES
@@ -92,10 +98,12 @@ logger.info("%s v%s started", ENGINE_NAME, ENGINE_VERSION)
 # ─────────────────────────────────────────────
 
 if __name__ == "__main__":
+    # Local development entry point.  Binds to loopback and auto-reloads only when
+    # asked to (ENGINE_RELOAD=1); containers run uvicorn directly (see Dockerfile).
     uvicorn.run(
         "app.main:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True,
+        host=os.getenv("ENGINE_HOST", "127.0.0.1"),
+        port=int(os.getenv("ENGINE_PORT", "8000")),
+        reload=os.getenv("ENGINE_RELOAD") == "1",
         log_level="info",
     )

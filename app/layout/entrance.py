@@ -160,21 +160,53 @@ def _midpoint_on_shared_boundary(
     room_poly: Polygon,
     road_boundary: LineString,
     buffer_m: float = 0.05,
+    entrance_width: float = 1.2,
+    room_type: str = "",
 ) -> Optional[dict]:
     """
-    Return the midpoint of the shared boundary segment between room_poly
-    and road_boundary, as {"x": ..., "y": ...}.
+    Return the midpoint (or smart offset) of the shared boundary segment
+    between room_poly and road_boundary, as {"x": ..., "y": ...}.
     """
     try:
-        contact = room_poly.boundary.intersection(road_boundary.buffer(buffer_m))
-        if contact.is_empty:
-            return None
-        # Get longest component when result is a collection
-        if hasattr(contact, "geoms"):
-            contact = max(contact.geoms, key=lambda g: g.length)
+        # Intersect room boundary with straight road sub-segments directly so buffer() corner stubs don't skew interpolation
+        straight_segs: List[LineString] = []
+        raw_geoms = list(road_boundary.geoms) if hasattr(road_boundary, "geoms") else [road_boundary]
+        for rg in raw_geoms:
+            rpts = list(rg.coords)
+            for k in range(len(rpts) - 1):
+                s = LineString([rpts[k], rpts[k + 1]])
+                if s.length >= 1e-4:
+                    inter_s = room_poly.boundary.intersection(s.buffer(0.01, cap_style=2))
+                    if not inter_s.is_empty:
+                        sub_gs = list(inter_s.geoms) if hasattr(inter_s, "geoms") else [inter_s]
+                        for sg in sub_gs:
+                            if isinstance(sg, LineString) and sg.length >= 1e-4:
+                                # Project endpoints onto s directly so perp corner stubs drop out
+                                p_a = s.interpolate(s.project(ShapelyPoint(sg.coords[0])))
+                                p_b = s.interpolate(s.project(ShapelyPoint(sg.coords[-1])))
+                                proj_l = LineString([p_a, p_b])
+                                if proj_l.length >= 1e-4:
+                                    straight_segs.append(proj_l)
+
+        if straight_segs:
+            contact = max(straight_segs, key=lambda g: g.length)
+        else:
+            contact = room_poly.boundary.intersection(road_boundary.buffer(buffer_m))
+            if contact.is_empty:
+                return None
+            if hasattr(contact, "geoms"):
+                contact = max(contact.geoms, key=lambda g: g.length)
         if contact.length < 1e-4:
             return None
-        mid = contact.interpolate(0.5, normalized=True)
+
+        L = contact.length
+        min_win_space = 0.30 + 0.60 + 0.30  # 1.20m: gap + min_win + end_clearance
+        is_habitable = room_type.lower() in ("living", "dining", "bedroom", "foyer", "lobby")
+        if is_habitable and L < (entrance_width + 2 * min_win_space) and L >= (entrance_width + min_win_space + 0.32):
+            target_dist = 0.32 + entrance_width / 2.0
+            mid = contact.interpolate(target_dist)
+        else:
+            mid = contact.interpolate(0.5, normalized=True)
         return {"x": round(mid.x, 4), "y": round(mid.y, 4)}
     except Exception:
         return None
@@ -264,35 +296,45 @@ def find_entrance_wall(
     best_room_poly = room_polygons[best["room_id"]]
 
     # ── Compute midpoint position on shared road boundary ─────────
-    position = _midpoint_on_shared_boundary(best_room_poly, road_boundary)
+    position = _midpoint_on_shared_boundary(
+        best_room_poly, road_boundary, entrance_width=entrance_width, room_type=best.get("room_type", "")
+    )
     if position is None:
         logger.error(
             "Could not compute midpoint for entrance room %s", best["room_id"]
         )
         return None
 
-    # ── Compute door bearing (outward normal of owning wall) ───
+    # ── Compute door bearing (outward normal of owning straight 2-point segment) ───
     try:
-        if hasattr(road_boundary, "geoms"):
-            pos_pt = ShapelyPoint(position["x"], position["y"])
-            road_seg = min(road_boundary.geoms, key=lambda g: g.distance(pos_pt))
-        else:
-            road_seg = road_boundary
+        pos_pt = ShapelyPoint(position["x"], position["y"])
+        seg_candidates = []
+        raw_geoms = list(road_boundary.geoms) if hasattr(road_boundary, "geoms") else [road_boundary]
+        for g in raw_geoms:
+            pts = list(g.coords)
+            for idx in range(len(pts) - 1):
+                sub_seg = LineString([pts[idx], pts[idx + 1]])
+                if sub_seg.length >= 1e-4:
+                    seg_candidates.append(sub_seg)
 
-        coords = list(road_seg.coords)
-        dx = coords[-1][0] - coords[0][0]
-        dy = coords[-1][1] - coords[0][1]
-        seg_len = math.hypot(dx, dy)
-        if seg_len > 1e-6:
-            tx = dx / seg_len
-            ty = dy / seg_len
-            n1 = (ty, -tx)
-            n2 = (-ty, tx)
-            mx = (coords[0][0] + coords[-1][0]) / 2.0
-            my = (coords[0][1] + coords[-1][1]) / 2.0
-            probe = ShapelyPoint(mx + 0.05 * n1[0], my + 0.05 * n1[1])
-            outward_n = n2 if best_room_poly.contains(probe) else n1
-            bearing = math.degrees(math.atan2(outward_n[0], outward_n[1])) % 360
+        if seg_candidates:
+            road_seg = min(seg_candidates, key=lambda s: (s.distance(pos_pt), -s.length))
+            coords = list(road_seg.coords)
+            dx = coords[-1][0] - coords[0][0]
+            dy = coords[-1][1] - coords[0][1]
+            seg_len = math.hypot(dx, dy)
+            if seg_len > 1e-6:
+                tx = dx / seg_len
+                ty = dy / seg_len
+                n1 = (ty, -tx)
+                n2 = (-ty, tx)
+                mx = (coords[0][0] + coords[-1][0]) / 2.0
+                my = (coords[0][1] + coords[-1][1]) / 2.0
+                probe = ShapelyPoint(mx + 0.05 * n1[0], my + 0.05 * n1[1])
+                outward_n = n2 if (inner_polygon.contains(probe) or best_room_poly.contains(probe)) else n1
+                bearing = math.degrees(math.atan2(outward_n[0], outward_n[1])) % 360
+            else:
+                bearing = 0.0
         else:
             bearing = 0.0
     except Exception:

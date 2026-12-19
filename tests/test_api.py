@@ -47,7 +47,11 @@ class TestGenerateEndpoint:
         resp = client.post("/api/v1/layouts/generate", json=rectangle_payload)
         assert resp.status_code == 200
         data = resp.json()
-        assert len(data["candidates"]) == 3
+        # Up to the requested number of *distinct* valid layouts; a small plot may
+        # only support fewer, in which case the response says so.
+        assert 1 <= len(data["candidates"]) <= 3
+        if len(data["candidates"]) < 3:
+            assert any(w["code"] == "FEWER_THAN_3_DISTINCT_VALID" for w in data["warnings"])
 
 
 class TestErrorHandling:

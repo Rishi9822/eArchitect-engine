@@ -35,14 +35,18 @@ def compute_measurements(
     carpet_area_sqm: Optional[float] = None,
     super_built_up_area_sqm: Optional[float] = None,
     total_wall_footprint_area_sqm: Optional[float] = None,
+    site_buildable_polygon: Optional[Polygon] = None,
     entrances: Optional[List[dict]] = None,
+    independent_wall_footprint_sqm: Optional[float] = None,
 ) -> dict:
     """
     Compute all estimator-ready geometric measurements.
 
     Args:
         plot_polygon:                  original plot (before setback)
-        inner_polygon:                 buildable area (after setback)
+        inner_polygon:                 building envelope (the footprint the rooms occupy)
+        site_buildable_polygon:        optional setback-reduced plot; the part of it
+                                       outside the envelope is reported as open land
         room_polygons:                 list of room Shapely Polygons
         walls:                         list of wall dicts with 'type', 'length'
         doors:                         list of door dicts
@@ -99,12 +103,18 @@ def compute_measurements(
         total_wall_footprint_area_sqm = max(0.0, room_area_sqm - carpet_area_sqm)
 
     perimeter = inner_polygon.length
+    site_buildable_area_sqm = (
+        site_buildable_polygon.area if site_buildable_polygon is not None else buildable_area_sqm
+    )
+    open_land_area_sqm = max(0.0, site_buildable_area_sqm - buildable_area_sqm)
 
     return {
         "plot_area_sqm": round(plot_area_sqm, 4),
         "plot_area_sqft": round(plot_area_sqm * SQ_M_TO_SQ_FT, 2),
         "buildable_area_sqm": round(buildable_area_sqm, 4),
         "buildable_area_sqft": round(buildable_area_sqm * SQ_M_TO_SQ_FT, 2),
+        "site_buildable_area_sqm": round(site_buildable_area_sqm, 4),
+        "open_land_area_sqm": round(open_land_area_sqm, 4),
         "room_area_sqm": round(room_area_sqm, 4),
         "room_area_sqft": round(room_area_sqm * SQ_M_TO_SQ_FT, 2),
         "built_up_area_sqm": round(built_up_area_sqm, 4),

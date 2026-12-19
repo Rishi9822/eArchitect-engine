@@ -40,6 +40,7 @@ from ..config import (
     FT_TO_M,
     PARKING_DEFAULT_AREA_SQM,
     get_room_defaults,
+    size_factor,
 )
 from ..geometry.polygon_utils import (
     aspect_ratio,
@@ -51,9 +52,13 @@ from ..geometry.polygon_utils import (
     clip_acute_corners,
     min_polygon_internal_angle,
     get_polygon_internal_angles,
+    repair_polygon,
+    compute_inscribed_circle_diameter,
 )
 
 from ..geometry.normalization import ensure_valid
+
+HABITABLE_ROOM_TYPES = {"living", "dining", "bedroom", "master_bedroom", "study", "foyer", "lobby"}
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +81,7 @@ class RoomSpec:
     max_aspect_ratio: float = 3.5
     priority: int = 50
     requires_exterior_wall: bool = False
+    size_factor: float = 1.0          # >1 under the "generous" room-size preference
 
 
 @dataclass
@@ -125,7 +131,8 @@ def build_room_specs(
             min_area_sqm = req["min_area_sqm"]
             cap_min, cap_max = ROOM_AREA_CAPS_SQM.get(room_type, (min_area_sqm, min_area_sqm * 2.0))
             min_area_sqm = max(min_area_sqm, cap_min)
-            max_area_sqm = req.get("max_area_sqm", cap_max)
+            factor = size_factor(room_type, preferences.get("spaciousness"))
+            max_area_sqm = req.get("max_area_sqm", cap_max * factor)
             if max_area_sqm < min_area_sqm:
                 max_area_sqm = min_area_sqm * 1.5
 
@@ -159,6 +166,7 @@ def build_room_specs(
                         "requires_exterior_wall",
                         defaults.requires_exterior_wall,
                     ),
+                    size_factor=factor,
                 )
             )
 
@@ -312,6 +320,7 @@ def recursive_bsp(
     rooms: List[RoomSpec],
     depth: int = 0,
     rng: Optional[random.Random] = None,
+    inner_polygon: Optional[Polygon] = None,
 ) -> BSPNode:
     """
     Recursively partition polygon to host the given rooms.
@@ -341,6 +350,33 @@ def recursive_bsp(
             ratio = min(0.85, max(0.15, max_cap / polygon.area))
             axis = compute_longest_axis(polygon)
             part_a, part_b = split_polygon(polygon, axis, ratio)
+
+            # Smart boundary check: if target room requires exterior wall, make sure it gets the exterior-facing piece
+            if inner_polygon is not None and part_a is not None and part_b is not None:
+                contact_a = part_a.intersection(inner_polygon.boundary).length
+                contact_b = part_b.intersection(inner_polygon.boundary).length
+                if getattr(target_room, "requires_exterior_wall", False):
+                    if contact_a < 0.3 and contact_b >= 0.3:
+                        ratio_alt = min(0.85, max(0.15, (polygon.area - max_cap) / polygon.area))
+                        pa2, pb2 = split_polygon(polygon, axis, ratio_alt)
+                        if pa2 is not None and pb2 is not None:
+                            aux_type = "utility" if target_room.type in ("kitchen", "dining") else (
+                                "store" if target_room.type in ("bedroom", "master_bedroom") else "verandah"
+                            )
+                            aux_spec = RoomSpec(
+                                id=f"{aux_type}_{depth}",
+                                type=aux_type,
+                                zone="service" if aux_type in ("utility", "store") else "public",
+                                min_area_sqm=3.0,
+                                max_area_sqm=pa2.area,
+                                min_width_m=1.5,
+                                min_length_m=1.5,
+                                priority=5,
+                            )
+                            node.left = BSPNode(polygon=pa2, depth=depth + 1, room=aux_spec)
+                            node.right = BSPNode(polygon=pb2, depth=depth + 1, room=target_room)
+                            return node
+
             if part_a is not None and part_b is not None:
                 node.left = BSPNode(polygon=part_a, depth=depth + 1, room=target_room)
                 aux_type = "utility" if target_room.type in ("kitchen", "dining") else (
@@ -404,6 +440,7 @@ def recursive_bsp(
         candidate_axes.extend(edge_bearings)
 
     best_split = None
+    best_split_inscribed_ok = False
 
     for axis in candidate_axes:
         best_ratio = find_best_ratio(polygon, axis, target_ratio)
@@ -435,13 +472,25 @@ def recursive_bsp(
             r.min_area_sqm for r in right_rooms
         ) * BSP_AREA_TOLERANCE
 
-        if left_area_ok and right_area_ok and left_width_ok and right_width_ok:
+        left_has_hab = any(getattr(r, "type", "") in HABITABLE_ROOM_TYPES for r in left_rooms)
+        right_has_hab = any(getattr(r, "type", "") in HABITABLE_ROOM_TYPES for r in right_rooms)
+
+        left_inscribed_ok = not left_has_hab or (compute_inscribed_circle_diameter(left_poly) >= 2.35)
+        right_inscribed_ok = not right_has_hab or (compute_inscribed_circle_diameter(right_poly) >= 2.35)
+
+        if left_area_ok and right_area_ok and left_width_ok and right_width_ok and left_inscribed_ok and right_inscribed_ok:
             best_split = (left_poly, right_poly, axis)
+            best_split_inscribed_ok = True
             break
+        elif left_area_ok and right_area_ok and left_width_ok and right_width_ok:
+            if best_split is None or not best_split_inscribed_ok:
+                best_split = (left_poly, right_poly, axis)
+                best_split_inscribed_ok = False
         elif left_area_ok and right_area_ok:
             # Area OK but width marginal — keep as fallback
             if best_split is None:
                 best_split = (left_poly, right_poly, axis)
+                best_split_inscribed_ok = False
 
     if best_split is None:
         # Split failed entirely — assign highest-priority room to leaf
@@ -449,8 +498,8 @@ def recursive_bsp(
         return node
 
     left_poly, right_poly, _ = best_split
-    node.left = recursive_bsp(left_poly, left_rooms, depth + 1, rng)
-    node.right = recursive_bsp(right_poly, right_rooms, depth + 1, rng)
+    node.left = recursive_bsp(left_poly, left_rooms, depth + 1, rng, inner_polygon=inner_polygon)
+    node.right = recursive_bsp(right_poly, right_rooms, depth + 1, rng, inner_polygon=inner_polygon)
     return node
 
 
@@ -478,49 +527,90 @@ def classify_dead_space(poly: Polygon) -> str:
     """
     Heuristic classification of leftover polygons.
 
-    Rules:
-      - Acute triangle (max angle > 120°) → storage
-      - Narrow strip (aspect ratio > 5:1) → passage
-      - Area > 6 sqm AND aspect < 3:1     → utility
-      - Else                               → unusable
+    Rules (STEP 2A):
+      - Any piece < 1.5 m2 or < 0.9 m wide is never 'storage' -> 'unusable'
+      - Area >= 6 sqm AND aspect <= 3:1  -> 'utility'
+      - Narrow strip (aspect > 5:1, width >= 0.9m) -> 'passage'
+      - Area >= 1.5 sqm & width >= 0.9m  -> 'storage'
+      - Else                             -> 'unusable'
     """
-    import numpy as np
-
-    coords = list(poly.exterior.coords)
-    n = len(coords) - 1
-
-    ar = aspect_ratio(poly)
     area = poly.area
+    mw = min_dimension(poly)
+    ar = aspect_ratio(poly)
 
-    if n <= 4:
-        vertices = np.array(coords[:-1])
-        max_angle = 0.0
-        min_angle = 180.0
-        for i in range(n):
-            a = vertices[(i - 1) % n]
-            b = vertices[i]
-            c = vertices[(i + 1) % n]
-            ab = a - b
-            cb = c - b
-            denom = np.linalg.norm(ab) * np.linalg.norm(cb)
-            if denom < 1e-9:
-                continue
-            cos_angle = np.dot(ab, cb) / denom
-            cos_angle = np.clip(cos_angle, -1.0, 1.0)
-            angle_deg = math.degrees(math.acos(cos_angle))
-            max_angle = max(max_angle, angle_deg)
-            min_angle = min(min_angle, angle_deg)
-
-        if max_angle > 120 or min_angle < 60.0:
-            return "storage"
-
-    if ar > 5.0:
-        return "passage"
+    if area < 1.5 or mw < 0.9:
+        return "unusable"
 
     if area >= 6.0 and ar <= 3.0:
         return "utility"
 
-    return "unusable"
+    if ar > 5.0 and mw >= 0.9:
+        return "passage"
+
+    return "storage"
+
+
+def merge_slivers_into_neighbors(
+    room_leaves: Dict[str, BSPNode],
+    leftover_polys: List[Polygon],
+    min_area: float = 1.5,
+    min_width: float = 0.9,
+) -> List[Polygon]:
+    """
+    Merge any leftover polygon with area < min_area or min_width < min_width
+    into the neighbouring room leaf with the longest shared boundary.
+
+    Returns remaining valid non-sliver leftover polygons (>= min_area and >= min_width).
+    """
+    remaining: List[Polygon] = []
+    for raw_g in leftover_polys:
+        if raw_g is None or raw_g.is_empty or not isinstance(raw_g, Polygon):
+            continue
+        g = repair_polygon(raw_g)
+        if g.is_empty or g.area < 1e-4:
+            continue
+
+        mw = min_dimension(g)
+        is_sliver = g.area < min_area or mw < min_width
+        if not is_sliver:
+            remaining.append(g)
+            continue
+
+        # Find neighbour room leaves ranked by shared boundary length descending
+        candidates = []
+        for rid, leaf in room_leaves.items():
+            if leaf.polygon is None or leaf.polygon.is_empty:
+                continue
+            try:
+                shared = leaf.polygon.boundary.intersection(g.boundary.buffer(0.02))
+                slen = shared.length if not shared.is_empty else 0.0
+            except Exception:
+                slen = 0.0
+            if slen > 0.05:
+                rtype = leaf.room.type.lower() if leaf.room else ""
+                if rtype == "parking":
+                    continue
+                max_cap = getattr(leaf.room, "max_area_sqm", 999.0) if leaf.room else 999.0
+                exceeds = 1 if (leaf.polygon.area + g.area > max_cap - 0.05) else 0
+                pref_bonus = 1 if rtype in ("verandah", "utility", "store") else 0
+                candidates.append((exceeds, -pref_bonus, -slen, rid, leaf))
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        merged = False
+        for _, _, _, rid, leaf in candidates:
+            try:
+                u = repair_polygon(unary_union([leaf.polygon, g]))
+                if isinstance(u, Polygon) and u.is_valid and u.is_simple:
+                    leaf.polygon = u
+                    merged = True
+                    break
+            except Exception:
+                continue
+
+        if not merged and g.area >= min_area:
+            remaining.append(g)
+
+    return remaining
 
 
 # ─────────────────────────────────────────────
@@ -582,7 +672,7 @@ def generate_bsp_layout(
         zone_rooms = rooms_by_zone.get(zone, [])
         if not zone_rooms:
             continue
-        root = recursive_bsp(zone_poly, zone_rooms, depth=0, rng=rng)
+        root = recursive_bsp(zone_poly, zone_rooms, depth=0, rng=rng, inner_polygon=inner_polygon)
         leaves = collect_leaves(root)
         for leaf in leaves:
             if leaf.room is not None:
@@ -613,6 +703,11 @@ def generate_bsp_layout(
                     if not absorbed:
                         acute_slivers.append(sl)
 
+    # Repair all room leaves: remove duplicate/collinear vertices, resolve self-intersections/spurs
+    for room_id, leaf in room_leaves.items():
+        if leaf.polygon and not leaf.polygon.is_empty:
+            leaf.polygon = repair_polygon(leaf.polygon)
+
     zone_used_polygons = [leaf.polygon for leaf in room_leaves.values()]
 
     # Detect dead spaces
@@ -622,17 +717,20 @@ def generate_bsp_layout(
     else:
         leftover = inner_polygon
 
-    dead_polygons: List[Polygon] = []
+    raw_leftovers: List[Polygon] = []
     if not leftover.is_empty:
         geoms = list(leftover.geoms) if hasattr(leftover, "geoms") else [leftover]
         for g in geoms:
-            if isinstance(g, Polygon) and g.area >= 0.5:
-                dead_polygons.append(g)
+            if isinstance(g, Polygon) and g.area > 1e-4:
+                raw_leftovers.append(repair_polygon(g))
 
-    # Include any unabsorbed acute slivers as dead space (storage nooks)
     for sl in acute_slivers:
-        if sl.is_valid and sl.area >= 0.1 and not any(sl.intersects(d) and sl.intersection(d).area > 0.9 * sl.area for d in dead_polygons):
-            dead_polygons.append(sl)
+        if sl.is_valid and sl.area > 1e-4 and not any(
+            sl.intersects(d) and sl.intersection(d).area > 0.9 * sl.area for d in raw_leftovers
+        ):
+            raw_leftovers.append(repair_polygon(sl))
+
+    dead_polygons = merge_slivers_into_neighbors(room_leaves, raw_leftovers, min_area=1.5, min_width=0.9)
 
     # Identify unplaced rooms
     placed_ids = set(room_leaves.keys())

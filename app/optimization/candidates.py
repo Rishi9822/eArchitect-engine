@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import random
-import secrets
+import time
 from typing import List, Dict, Optional
 
 from shapely.geometry import Polygon
@@ -24,6 +24,10 @@ from ..layout.bsp import RoomSpec
 from ..layout.strategies import dispatch_strategy
 
 logger = logging.getLogger(__name__)
+
+PRIMARY_STRATEGY = "architect"
+PLANNING_BUDGET_S = 9.0        # total planner time per request, shared by all variations
+MIN_VARIATION_BUDGET_S = 0.4
 
 
 def _derive_seed(base_seed: int, strategy: str, variation: str, index: int) -> int:
@@ -42,6 +46,9 @@ def generate_candidates(
     seed: Optional[int] = None,
     facing: str = "north",
     road_side: str = "front",
+    entrance_width: float = 1.2,
+    planning_budget_s: float = PLANNING_BUDGET_S,
+    allow_fallback: bool = True,
 ) -> List[Dict]:
     """
     Generate an internal pool of layout candidates using diverse strategy-variation pairs.
@@ -57,6 +64,7 @@ def generate_candidates(
         seed:            base random seed (optional)
         facing:          plot facing direction
         road_side:       plot road side ("front", "back", "left", "right")
+        entrance_width:  requested main-entrance width (m); the planner reserves frontage for it
 
     Returns:
         list of candidate dicts with BSP results, strategy, and variation
@@ -73,42 +81,53 @@ def generate_candidates(
     total_pairs = len(CANDIDATE_STRATEGY_VARIATION_PAIRS)
     internal_count = min(total_pairs, max(candidate_count * 3, INTERNAL_CANDIDATE_COUNT))
 
-    candidates = []
+    pairs = [(i, *CANDIDATE_STRATEGY_VARIATION_PAIRS[i % total_pairs]) for i in range(internal_count)]
+    primary = [p for p in pairs if p[1] == PRIMARY_STRATEGY]
+    fallback_pairs = [p for p in pairs if p[1] != PRIMARY_STRATEGY]
 
-    for i in range(internal_count):
-        strategy, variation = CANDIDATE_STRATEGY_VARIATION_PAIRS[i % total_pairs]
-        candidate_seed = _derive_seed(base_seed, strategy, variation, i)
+    candidates: List[Dict] = []
 
-        logger.info(
-            "Generating candidate %d/%d (strategy=%s, variation=%s, seed=%d)",
-            i + 1, internal_count, strategy, variation, candidate_seed,
-        )
+    started = time.perf_counter()
 
-        rng = random.Random(candidate_seed)
-
-        try:
-            result = dispatch_strategy(
-                strategy=strategy,
-                inner_polygon=inner_polygon,
-                specs=specs,
-                rng=rng,
-                facing=facing,
-                variation=variation,
-                road_side=road_side,
+    def run(batch):
+        for i, strategy, variation in batch:
+            remaining = max(MIN_VARIATION_BUDGET_S, planning_budget_s - (time.perf_counter() - started))
+            candidate_seed = _derive_seed(base_seed, strategy, variation, i)
+            logger.info(
+                "Generating candidate %d/%d (strategy=%s, variation=%s, seed=%d)",
+                i + 1, internal_count, strategy, variation, candidate_seed,
             )
+            rng = random.Random(candidate_seed)
+            try:
+                result = dispatch_strategy(
+                    strategy=strategy,
+                    inner_polygon=inner_polygon,
+                    specs=specs,
+                    rng=rng,
+                    facing=facing,
+                    variation=variation,
+                    road_side=road_side,
+                    entrance_width=entrance_width,
+                    time_budget_s=min(remaining, 2 * planning_budget_s / max(1, len(batch))) if strategy == PRIMARY_STRATEGY else None,
+                )
+                result["seed"] = candidate_seed
+                result["candidate_index"] = i
+                result["strategy"] = strategy
+                result["variation"] = variation
+                candidates.append(result)
+            except Exception as exc:
+                logger.warning(
+                    "Candidate %d (strategy=%s, var=%s) failed: %s",
+                    i + 1, strategy, variation, exc,
+                )
 
-            result["seed"] = candidate_seed
-            result["candidate_index"] = i
-            result["strategy"] = strategy
-            result["variation"] = variation
-
-            candidates.append(result)
-
-        except Exception as exc:
-            logger.warning(
-                "Candidate %d (strategy=%s, var=%s) failed: %s",
-                i + 1, strategy, variation, exc,
-            )
+    # The architect planner is the primary engine; the legacy BSP families are
+    # only a fallback for plots it cannot plan (they rarely pass the audit).
+    run(primary)
+    if not candidates and not allow_fallback:
+        return []     # caller will retry with a smaller programme
+    if not candidates:
+        run(fallback_pairs)
 
     if not candidates:
         logger.error("All candidates failed; generating fallback")

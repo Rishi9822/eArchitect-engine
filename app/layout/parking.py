@@ -148,35 +148,37 @@ def generate_parking_shutter_door(
     Generate an exterior shutter door (>= 2.4m) on the parking room's road-facing exterior wall.
     """
     road_boundary = _road_side_boundary(inner_polygon, road_side, facing)
-    contact = None
-    if road_boundary is not None and not road_boundary.is_empty:
-        try:
-            contact = parking_poly.boundary.intersection(road_boundary.buffer(0.08))
-        except Exception:
-            contact = None
+    road_buf = road_boundary.buffer(0.05) if (road_boundary is not None and not road_boundary.is_empty) else inner_polygon.boundary.buffer(0.05)
 
-    if contact is None or contact.is_empty or contact.length < 1.0:
-        # Fallback to exterior boundary contact
-        try:
-            contact = parking_poly.boundary.intersection(inner_polygon.boundary.buffer(0.08))
-        except Exception:
-            contact = None
+    # Pick the longest straight edge of parking_poly that lies along the road/exterior boundary
+    coords = list(parking_poly.exterior.coords)
+    best_seg = None
+    best_len = 0.0
+    for i in range(len(coords) - 1):
+        seg = LineString([coords[i], coords[i + 1]])
+        if seg.length < 1.0:
+            continue
+        inter = seg.intersection(road_buf)
+        if not inter.is_empty and inter.length >= seg.length * 0.85 and seg.length > best_len:
+            best_len = seg.length
+            best_seg = seg
 
-    if contact is None or contact.is_empty or contact.length < 1.0:
+    if best_seg is None:
+        # Fallback to any exterior edge of parking_poly
+        ext_buf = inner_polygon.boundary.buffer(0.05)
+        for i in range(len(coords) - 1):
+            seg = LineString([coords[i], coords[i + 1]])
+            if seg.length < 1.0:
+                continue
+            inter = seg.intersection(ext_buf)
+            if not inter.is_empty and inter.length >= seg.length * 0.85 and seg.length > best_len:
+                best_len = seg.length
+                best_seg = seg
+
+    if best_seg is None:
         return None
 
-    # Get linear piece
-    if hasattr(contact, "geoms"):
-        lines = [g for g in contact.geoms if isinstance(g, LineString) and g.length >= 0.5]
-        if not lines:
-            return None
-        line = max(lines, key=lambda l: l.length)
-    elif isinstance(contact, LineString) and contact.length >= 0.5:
-        line = contact
-    else:
-        return None
-
-    mid = line.interpolate(0.5, normalized=True)
+    mid = best_seg.interpolate(0.5, normalized=True)
     return {
         "id": door_id,
         "type": "shutter",

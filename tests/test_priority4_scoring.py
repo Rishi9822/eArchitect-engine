@@ -24,6 +24,7 @@ from app.config import (
     DOOR_ADJACENCY_FORBIDDEN,
     ZONE_MAP,
     PREFERRED_ADJACENCY_PAIRS,
+    AVOID_ADJACENCY_PAIRS,
 )
 from app.scoring.adjacency import score_adjacency
 from app.scoring.scorer import score_layout
@@ -138,7 +139,7 @@ class TestAdjacencyBreakdown:
     def test_only_canonical_pairs_in_breakdown(self, simple_layout):
         room_polygons, room_types, _ = simple_layout
         _, breakdown = score_adjacency(room_polygons, room_types, return_breakdown=True)
-        canonical = [set(p) for p in PREFERRED_ADJACENCY_PAIRS]
+        canonical = [set(p) for p in (*PREFERRED_ADJACENCY_PAIRS, *AVOID_ADJACENCY_PAIRS)]
         for item in breakdown:
             assert set(item["pair"]) in canonical, (
                 f"Non-canonical pair {item['pair']} in breakdown"

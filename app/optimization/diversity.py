@@ -47,7 +47,7 @@ def topology_signature(cand: dict) -> Tuple:
       - sorted room-type door graph edges
       - entrance room type
       - corridor presence / corridor type (passage vs wing corridor vs none)
-      - variation / zone order label
+      - layout family (variation without its "_mirror" suffix)
     """
     rooms = cand.get("rooms", [])
     corridors = cand.get("corridors", [])
@@ -79,7 +79,11 @@ def topology_signature(cand: dict) -> Tuple:
         var = str(cand.get("variation", ""))
         corr_kind = f"corridor:{var}" if var else "corridor"
 
-    return (edge_pairs, ent_type, corr_kind)
+    # Same door graph, different plan: rows vs columns vs spine vs strip (and the
+    # stacked dining/kitchen "hub") are different layouts; a mirror image is not.
+    family = str(cand.get("variation", "")).removesuffix("_mirror")
+
+    return (edge_pairs, ent_type, corr_kind, family)
 
 
 def _has_valid_corridor(cand: dict) -> bool:

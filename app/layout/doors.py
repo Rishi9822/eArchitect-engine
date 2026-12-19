@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 
 
 
+# Rooms a parking bay may have an internal door to.
+PARKING_DOOR_NEIGHBOURS = frozenset({"living", "dining", "kitchen", "foyer", "utility", "store", "verandah"})
+
+
 def _edge_order(edge: dict) -> tuple:
     """Rotation-invariant ordering of candidate door edges.
 
@@ -132,6 +136,13 @@ def classify_door_edge(
     # Explicit FORBIDDEN pairs
     if _matches(DOOR_ADJACENCY_FORBIDDEN, t_a, t_b):
         return float("inf")
+
+    # A car bay opens onto the street and, at most, into the public / service side
+    # of the house: never into the passage, a bedroom or any other private room.
+    if "parking" in (t_a, t_b):
+        other = t_b if t_a == "parking" else t_a
+        if other not in PARKING_DOOR_NEIGHBOURS:
+            return float("inf")
 
     # Both rooms private (and neither is corridor/toilet/bathroom) -> FORBIDDEN (e.g. bedroom <-> bedroom)
     zone_a = ZONE_MAP.get(t_a, "")
@@ -254,9 +265,9 @@ def generate_doors(
                 )
                 continue
 
-            # Discourage direct entrance_room <-> bedroom when bedrooms >= 2 (enforce >= 2 hops)
-            b_cnt = sum(1 for r in room_ids if room_types.get(r, "").lower() in ("bedroom", "master_bedroom"))
-            if b_cnt >= 2 and entrance_room_id and (
+            # The entrance room never opens straight into a bedroom unless that is the
+            # only way in (cost 50 keeps it a last resort).
+            if entrance_room_id and (
                 (id_a == entrance_room_id and type_b.lower() in ("bedroom", "master_bedroom"))
                 or (id_b == entrance_room_id and type_a.lower() in ("bedroom", "master_bedroom"))
             ):
@@ -295,6 +306,14 @@ def generate_doors(
     toilet_count = sum(1 for rid in room_ids if room_types.get(rid, "").lower() in ("toilet", "bathroom"))
     attached_to_bedroom: Dict[str, Set[str]] = defaultdict(set)
     public_toilet_connected = False
+    # toilets that touch each master bedroom: the master has first claim on them
+    master_toilets: Dict[str, Set[str]] = defaultdict(set)
+    for edge in candidate_edges:
+        ta, tb = edge["type_a"].lower(), edge["type_b"].lower()
+        if ta == "master_bedroom" and tb in ("toilet", "bathroom"):
+            master_toilets[edge["id_a"]].add(edge["id_b"])
+        elif tb == "master_bedroom" and ta in ("toilet", "bathroom"):
+            master_toilets[edge["id_b"]].add(edge["id_a"])
 
     while len(visited) < len(room_ids):
         best_edge = None
@@ -327,6 +346,11 @@ def generate_doors(
                 if bed_id and toi_id:
                     if len(attached_to_bedroom[bed_id]) >= 1:
                         continue
+                    if room_types.get(bed_id, "").lower() == "bedroom" and any(
+                        toi_id in tset and not attached_to_bedroom[mid]
+                        for mid, tset in master_toilets.items()
+                    ):
+                        continue    # a toilet beside a master bedroom that has none yet is the master's first
 
                 # Common toilet prioritization: at least one toilet must be reachable from
                 # living/foyer/corridor/passage without crossing a bedroom or opening onto kitchen/dining/verandah
@@ -341,7 +365,7 @@ def generate_doors(
                     # Strictly prefer connecting common toilet directly to public/corridor/passage
                     cost = min(cost, 0.25)
 
-                key = (cost, -edge["length"])
+                key = (round(cost, 6), -round(edge["length"], 3))   # rounded: rotating the plot must not change ties
                 if key < best_key:
                     best_key = key
                     best_edge = edge
@@ -434,6 +458,15 @@ def generate_doors(
                 extra_required_edges.append(e)
                 tree_edge_set.add(pair)
                 public_toilet_connected = True
+                break
+
+    # A car bay that shares a wall with the living room opens into it: park, step in.
+    if not any({e["type_a"].lower(), e["type_b"].lower()} == {"parking", "living"} for e in tree_edges):
+        for e in sorted(candidate_edges, key=_edge_order):
+            pair = tuple(sorted([e["id_a"], e["id_b"]]))
+            if {e["type_a"].lower(), e["type_b"].lower()} == {"parking", "living"} and pair not in tree_edge_set:
+                extra_required_edges.append(e)
+                tree_edge_set.add(pair)
                 break
 
     # Helper to check if a bedroom has toilet access without crossing other bedrooms

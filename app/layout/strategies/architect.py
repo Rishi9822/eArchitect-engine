@@ -39,6 +39,7 @@ from ...config import (
     ROOM_PROGRAM_SPECS,
 )
 from ...geometry.normalization import ensure_valid
+from ..adjacency_rules import evaluate_adjacency
 from ..bsp import BSPNode, RoomSpec
 from ..frame import horizontal_intervals, road_frame, to_uv, to_xy
 
@@ -61,12 +62,20 @@ FRONT_SCAN_MAX_STEPS = 20
 FAR_SCAN_STEP_M = 0.5
 MIN_BLOCK_OVERLAP_M = 2.5          # stacked blocks must share a wall this long
 MIN_DOOR_WALL_M = 1.5              # 0.9 m door + 2 x 0.3 m clearance
-MIN_TOILET_DOOR_WALL_M = 1.35
+MIN_TOILET_DOOR_WALL_M = 1.36             # 0.75 m door + 2 x 0.3 m, plus rounding margin
+TOILET_MAX_AREA_M2 = 4.0           # audit limit for a common toilet
 MIN_ENTRANCE_FRONTAGE_M = 1.9
 ENTRANCE_CLEARANCE_M = 0.7         # door-to-corner clearance, both ends together
 TOP_SIZES_PER_BLOCK = 40
 MAX_COMBINATIONS = 150
 PLANS_TO_COMPARE = 4
+# Car bay vs entrance room: score per metre between them, the gap that counts as
+# "next to" it, and the extra cost of a bay in front of the house.
+PARKING_GAP_WEIGHT = 0.6
+PARKING_ADJACENT_M = 0.3
+FRONT_PARKING_PENALTY = 1.0
+# Score per unit of missing architectural adjacency (see config.ADJACENCY_RELATIONS).
+ADJACENCY_PLAN_WEIGHT = 2.0
 MAX_PASSAGE_LENGTH_M = 26.0
 MAX_BLOCK_DEPTH_M = 30.0
 MIN_BLOCK_DEPTH_M = 3.0
@@ -75,6 +84,7 @@ SEARCH_BUDGET_S = 2.0
 FRONT_SET_BACK_M = 6.0             # first try houses that stand near the road
 SPINE_WIDTH_M = 1.6                # hall between the two bedroom columns
 MIN_SPINE_BLOCK_WIDTH_M = 7.6
+MIN_BEDROOMS_FOR_SPINE = 3
 MAX_SPINE_ARRANGEMENTS = 3
 SPINE_COLUMN_BIASES = (1.0, 0.8, 1.25)   # relative width given to the left column
 
@@ -241,6 +251,11 @@ class _Program:
     pub_extra: List[RoomSpec] = field(default_factory=list)
     priv_extra: List[RoomSpec] = field(default_factory=list)
     entrance_frontage: float = MIN_ENTRANCE_FRONTAGE_M   # road-side wall the entrance room must show
+    # the kitchen must share a door-wide wall with the dining room; only the spine
+    # layout with the living room between dining and kitchen gives that up
+    strict_kitchen: bool = True
+    # the car bay shares a door-wide wall with the living room (drive in, step into the living room)
+    bay_on_living: bool = False
 
     @classmethod
     def from_specs(cls, specs: Sequence[RoomSpec]) -> "_Program":
@@ -279,16 +294,23 @@ class _Program:
         n_attached = max(0, min(len(self.beds), len(self.toilets) - 1))
         return {self.toilets[i].id: self.beds[i].id for i in range(n_attached)}
 
-    def public_sequence(self, hub: bool = False) -> List[RoomSpec]:
-        """Public rooms in plan order.
+    def _service_extras(self) -> Tuple[List[RoomSpec], List[RoomSpec]]:
+        """(rooms that belong beside the living room, rooms that belong beside the kitchen)."""
+        beside_living = [s for s in self.pub_extra if s.type in ("pooja", "verandah")]
+        beside_kitchen = [s for s in self.pub_extra if s not in beside_living]
+        return beside_living, beside_kitchen
 
-        Default: living -> dining -> kitchen (dining mediates between the two).
-        ``hub``: dining | living | kitchen, i.e. the living room is the hub that
-        both neighbours open onto, which gives a different door topology.
+    def public_sequence(self, hub: bool = False) -> List[RoomSpec]:
+        """Public rooms in plan order, so that neighbours in the list are neighbours in the plan.
+
+        Default: foyer, pooja/verandah, living, dining, kitchen, utility/store:
+        the dining room mediates between living room and kitchen, and the
+        kitchen's helpers sit beside it.  ``hub`` keeps the same neighbours but
+        stacks dining and kitchen in one column beside the living room (see
+        ``_public_nodes``).
         """
-        if hub and self.living and self.dining:
-            return [*self.foyer, *self.dining, *self.living, *self.kitchen, *self.pub_extra]
-        return [*self.foyer, *self.living, *self.dining, *self.kitchen, *self.pub_extra]
+        beside_living, beside_kitchen = self._service_extras()
+        return [*self.foyer, *beside_living, *self.living, *self.dining, *self.kitchen, *beside_kitchen]
 
     def private_cells(self, stack: bool) -> List[List[RoomSpec]]:
         """Private-zone cells in plan order.
@@ -424,6 +446,7 @@ class _Block:
     passage_area: Callable[[float, float], float]
     depth_for: Callable[[float, float], float]     # (width, room_area) -> depth
     min_width: float = 3.0
+    common_toilets: frozenset = frozenset()     # toilets that open onto the passage: they need a door-wide frontage
 
     @property
     def rooms(self) -> List[Leaf]:
@@ -437,13 +460,44 @@ def _cell_node(cell: Sequence[RoomSpec], comfort: float, stack_axis: str, revers
     return Split(stack_axis, list(reversed(leaves)) if reverse else leaves)
 
 
-def _build_blocks(
+def _public_nodes(prog: _Program, comfort: float, hub: bool, living_in_middle: bool = False) -> List[Node]:
+    """Slicing-tree nodes of the public rooms, left to right.
+
+    With ``hub`` the dining room and the kitchen are stacked in one column beside
+    the living room (kitchen behind the dining room): the living room still opens
+    to the dining room, the kitchen to the dining room, and the plan gets a
+    different, deeper shape.
+    """
+    if living_in_middle and prog.living and prog.dining and prog.kitchen:
+        # dining | living | kitchen: the living room spans the hall of a spine plan
+        beside_living, beside_kitchen = prog._service_extras()
+        return [_leaf_for(sp, comfort) for sp in (
+            *prog.foyer, *beside_living, *prog.dining, *prog.living, *prog.kitchen, *beside_kitchen,
+        )]
+    if hub and prog.living and prog.dining and prog.kitchen:
+        beside_living, beside_kitchen = prog._service_extras()
+        column = Split("v", [_leaf_for(prog.dining[0], comfort), _leaf_for(prog.kitchen[0], comfort)])
+        rest = [*prog.dining[1:], *prog.kitchen[1:]]
+        return [
+            *(_leaf_for(sp, comfort) for sp in (*prog.foyer, *beside_living, *prog.living)),
+            column,
+            *(_leaf_for(sp, comfort) for sp in (*rest, *beside_kitchen)),
+        ]
+    return [_leaf_for(sp, comfort) for sp in prog.public_sequence()]
+
+
+def _build_blocks_raw(
     prog: _Program, template: str, mirror: bool, comfort: float, stack: bool, hub: bool = False,
     arrangement: int = 0,
 ) -> List[_Block]:
-    pub_leaves: List[Node] = [
-        _leaf_for(s, comfort) for s in prog.public_sequence(hub and template in ("rows", "spine"))
-    ]
+    n_spine = len(_spine_arrangements(prog, stack)) * len(SPINE_COLUMN_BIASES) if template == "spine" else 0
+    living_in_middle = template == "spine" and arrangement >= n_spine > 0
+    if living_in_middle:
+        arrangement -= n_spine
+    prog.strict_kitchen = not living_in_middle
+    pub_leaves: List[Node] = _public_nodes(
+        prog, comfort, hub and template in ("rows", "spine"), living_in_middle,
+    )
     cells = prog.private_cells(stack)
 
     if template == "spine":
@@ -524,6 +578,18 @@ def _build_blocks(
 # SIZING
 # ─────────────────────────────────────────────
 
+
+def _build_blocks(
+    prog: _Program, template: str, mirror: bool, comfort: float, stack: bool, hub: bool = False,
+    arrangement: int = 0,
+) -> List[_Block]:
+    blocks = _build_blocks_raw(prog, template, mirror, comfort, stack, hub, arrangement)
+    attached = set(prog.attachments())
+    common = frozenset(t.id for t in prog.toilets if t.id not in attached)
+    for block in blocks:
+        block.common_toilets = common
+    return blocks
+
 def _allocate(rooms: Sequence[Leaf], total: float) -> Optional[Dict[str, float]]:
     """Share ``total`` m2 over ``rooms`` within [lo, hi], preferring ``pref``."""
     areas = {leaf.spec.id: leaf.lo for leaf in rooms}
@@ -587,6 +653,14 @@ def _evaluate_block(
                 if max(w, h) > MAX_PASSAGE_LENGTH_M:
                     return None
                 continue
+            if leaf.spec.id in block.common_toilets and block.min_width < MIN_SPINE_BLOCK_WIDTH_M:
+                # a common toilet opens onto the passage: it needs a door-wide wall there
+                for other in leaves:
+                    if other.kind != "passage":
+                        continue
+                    touch = _shared_length(r, rects[other.spec.id])
+                    if 1e-6 < touch < MIN_TOILET_DOOR_WALL_M + 0.01:
+                        too_narrow[leaf.spec.id] = (MIN_TOILET_DOOR_WALL_M + 0.01) / touch
             p = _room_penalty(leaf, w, h, w * h)
             if p is None:
                 short = min(w, h)
@@ -602,7 +676,10 @@ def _evaluate_block(
         # A room just under its minimum width: give it a bigger share of the block
         # (the others shrink) and place again.
         for rid, factor in too_narrow.items():
-            weights[rid] *= factor * factor * 1.02
+            if room_leaves[rid].spec.type in TOILETS:
+                weights[rid] *= factor * 1.01      # small rooms: no overshoot, the audit caps their area
+            else:
+                weights[rid] *= factor * factor * 1.02
     else:
         return None
 
@@ -611,7 +688,10 @@ def _evaluate_block(
         for rid, leaf in room_leaves.items():
             r = rects[rid]
             area = (r[2] - r[0]) * (r[3] - r[1])
-            if area < leaf.lo * 0.97 or area > leaf.hi * 1.03:
+            ceiling = leaf.hi * 1.03
+            if leaf.spec.type in TOILETS:
+                ceiling = min(ceiling, TOILET_MAX_AREA_M2)    # the audit's hard limit for a toilet
+            if area < leaf.lo * 0.97 or area > ceiling:
                 return None
         areas = {rid: (rects[rid][2] - rects[rid][0]) * (rects[rid][3] - rects[rid][1]) for rid in room_leaves}
 
@@ -735,6 +815,16 @@ class _Fitter:
                 return False
         return True
 
+    def on_road(self, rect: Rect) -> bool:
+        """True when the rectangle's road-side (low-v) edge lies on the plot boundary,
+        i.e. the street is right in front of it and a car can drive in."""
+        u0, v0, u1, _ = rect
+        probe = v0 - 0.02
+        open_len = sum(
+            max(0.0, min(b, u1) - max(a, u0)) for a, b in self._intervals(probe)
+        )
+        return open_len <= 0.05 * (u1 - u0)
+
     def fits_somewhere(self, width: float, depth: float, set_back: Optional[float] = None) -> bool:
         """Necessary condition: a width x depth rectangle fits inside the plot.
 
@@ -834,7 +924,10 @@ class _Fitter:
                     park: Optional[Rect] = None
                     if park_mode:
                         park = self._parking_rect(first, park_mode, front_v)
-                        if not self.covers(park) or any(_rects_overlap(park, r) for r in placed):
+                        if (
+                            not self.covers(park) or not self.on_road(park)
+                            or any(_rects_overlap(park, r) for r in placed)
+                        ):
                             continue
                     return placed, park
         return None
@@ -934,11 +1027,23 @@ def _plan_problem(
             return None, "dining-living"
     if prog.kitchen:
         k = prog.kitchen[0].id
-        partners = [s.id for s in (*prog.dining, *prog.living)] + ([PASSAGE_ID] if has_passage else [])
-        if not any(wall(k, pid) >= MIN_DOOR_WALL_M for pid in partners):
-            return None, "kitchen-access"
+        if prog.dining:
+            # food is served in the dining room: the kitchen must open onto it
+            if prog.strict_kitchen and wall(k, prog.dining[0].id) < MIN_DOOR_WALL_M:
+                return None, "kitchen-dining"
+            if not prog.strict_kitchen and not any(
+                wall(k, pid) >= MIN_DOOR_WALL_M for pid in (*(s.id for s in (*prog.dining, *prog.living)), *([PASSAGE_ID] if has_passage else []))
+            ):
+                return None, "kitchen-access"
+        else:
+            partners = [s.id for s in prog.living] + ([PASSAGE_ID] if has_passage else [])
+            if not any(wall(k, pid) >= MIN_DOOR_WALL_M for pid in partners):
+                return None, "kitchen-access"
     if prog.foyer and prog.living and wall(prog.foyer[0].id, prog.living[0].id) < MIN_DOOR_WALL_M:
         return None, "foyer-living"
+    if prog.bay_on_living and prog.parking and prog.living:
+        if wall(prog.parking[0].id, prog.living[0].id) < MIN_DOOR_WALL_M:
+            return None, "parking-living"
     return footprint, None
 
 
@@ -961,6 +1066,50 @@ def _parse_variation(variation: Optional[str]) -> Tuple[str, bool, float, bool]:
     hub = "hub" in name or template == "spine"
     comfort = 0.6 if mirror else 1.0
     return template, mirror, comfort, hub
+
+
+def _rect_gap(a: Rect, b: Rect) -> float:
+    """Distance between two rectangles (0 when they touch or overlap)."""
+    dx = max(a[0] - b[2], b[0] - a[2], 0.0)
+    dy = max(a[1] - b[3], b[1] - a[3], 0.0)
+    return math.hypot(dx, dy)
+
+
+def _plan_adjacency(rects: Dict[str, Tuple[Rect, RoomSpec]]) -> float:
+    """Architectural adjacency quality (0..1) of a placed plan, ignoring doors."""
+    types = {rid: spec.type for rid, (_, spec) in rects.items()}
+    return evaluate_adjacency(
+        types, lambda a, b: _shared_length(rects[a][0], rects[b][0]),
+    )[0]
+
+
+def _parking_gap(park: Rect, rooms: Dict[str, Tuple[Rect, RoomSpec]], prog: _Program) -> float:
+    """Distance from the car bay to the nearest entrance room (living / foyer)."""
+    gaps = [
+        _rect_gap(park, rooms[s.id][0])
+        for s in (*prog.living, *prog.foyer) if s.id in rooms
+    ]
+    return min(gaps) if gaps else 0.0
+
+
+def _ordered_park_modes(
+    prog: _Program, modes: List[Optional[str]], width: float, rel: Dict[str, Rect],
+) -> List[Optional[str]]:
+    """Car-bay sides, the one beside the entrance room first.
+
+    The bay sits on the left or right of the first block; it can only touch the
+    living room (or foyer) when that room is at the matching end of the block.
+    """
+    if modes == [None]:
+        return modes
+    ends = {"left": False, "right": False}
+    for spec in (*prog.foyer, *prog.living):
+        r = rel.get(spec.id)
+        if r is not None:
+            ends["left"] = ends["left"] or r[0] <= 1e-6
+            ends["right"] = ends["right"] or r[2] >= width - 1e-6
+    preferred = [m for m in modes if m is not None and ends.get(m.replace("front_", ""), False)]
+    return preferred + [m for m in modes if m not in preferred]
 
 
 def _search_blocks(
@@ -1006,11 +1155,13 @@ def _search_blocks(
         if time.perf_counter() > deadline or evaluated >= MAX_COMBINATIONS:
             break
         sizes = [(w, d) for w, d, _ in chosen]
-        for mode in park_modes:
+        best: Optional[_Plan] = None
+        fitted_any = False
+        for mode in _ordered_park_modes(prog, park_modes, sizes[0][0], chosen[0][2]):
             fitted = fitter.fit(sizes, mode)
             if fitted is None:
                 continue
-            evaluated += 1      # only combinations that fit the plot count against the limit
+            fitted_any = True
             placed, park_rect = fitted
             rooms: Dict[str, Tuple[Rect, RoomSpec]] = {}
             for block, (_, _, rel), origin in zip(blocks, chosen, placed):
@@ -1026,12 +1177,25 @@ def _search_blocks(
                 continue
             offset = abs(footprint.centroid.x - fitter.u_center) / max(1.0, u_hi - u_lo)
             outline = 1.0 - footprint.area / max(footprint.convex_hull.area, 1e-9)
-            plans.append(_Plan(
+            score = penalty + 0.4 * offset + 3.0 * outline
+            score += ADJACENCY_PLAN_WEIGHT * (1.0 - _plan_adjacency(all_rects))
+            if park_rect is not None and park_spec is not None:
+                # the car bay belongs next to the entrance room
+                score += PARKING_GAP_WEIGHT * _parking_gap(park_rect, rooms, prog)
+                score += FRONT_PARKING_PENALTY if mode.startswith("front") else 0.0
+            plan = _Plan(
                 rooms=rooms,
                 parking=(park_rect, park_spec) if park_rect is not None and park_spec is not None else None,
-                score=penalty + 0.4 * offset + 3.0 * outline,
-            ))
-            break  # first parking mode that works for this sizing
+                score=score,
+            )
+            if best is None or plan.score < best.score:
+                best = plan
+            if park_rect is None or (not mode.startswith("front") and _parking_gap(park_rect, rooms, prog) <= PARKING_ADJACENT_M):
+                break       # nothing beats a bay that touches the living room
+        if fitted_any:
+            evaluated += 1      # only combinations that fit the plot count against the limit
+        if best is not None:
+            plans.append(best)
         if len(plans) >= PLANS_TO_COMPARE:
             break
     return plans
@@ -1042,14 +1206,17 @@ def _search(
     budget_s: float = SEARCH_BUDGET_S,
 ) -> Optional[_Plan]:
     """Best plan over flat and stacked (wet-core) private layouts."""
+    if template == "spine" and len(prog.beds) < MIN_BEDROOMS_FOR_SPINE:
+        return None     # smaller houses are planned with rows / columns; the hall would only waste the budget
     fitter = _Fitter(poly_uv)
     deadline = time.perf_counter() + budget_s
     plans: List[_Plan] = []
     for stack in (False, True):
         if stack and not (prog.attachments() and len(prog.toilets) > len(prog.attachments())):
             continue  # nothing to stack
+        # spine: every arrangement twice - dining/kitchen column first, then living in the middle
         n_arrangements = (
-            len(_spine_arrangements(prog, stack)) * len(SPINE_COLUMN_BIASES) if template == "spine" else 1
+            2 * len(_spine_arrangements(prog, stack)) * len(SPINE_COLUMN_BIASES) if template == "spine" else 1
         )
         for arrangement in range(n_arrangements):
             blocks = _build_blocks(prog, template, mirror, comfort, stack, hub, arrangement)
@@ -1101,7 +1268,17 @@ def generate(
     prog.entrance_frontage = max(MIN_ENTRANCE_FRONTAGE_M, entrance_width + ENTRANCE_CLEARANCE_M)
     # Parking is the hardest thing to fit; give it half the budget, keep the rest
     # for the fallback without it.
-    plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.5 * time_budget_s if prog.parking else time_budget_s)
+    plan: Optional[_Plan] = None
+    if prog.parking and prog.living:
+        # Best: the car bay opens straight into the living room.  If the plot
+        # cannot give that, a bay elsewhere on the road is still better than none.
+        prog.bay_on_living = True
+        plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.3 * time_budget_s)
+        prog.bay_on_living = False
+        if plan is None:
+            plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.25 * time_budget_s)
+    else:
+        plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.5 * time_budget_s if prog.parking else time_budget_s)
     omitted_parking: List[RoomSpec] = []
     if plan is None and prog.parking:
         # Parking is an optional extra: a house without a car bay is better than
@@ -1109,7 +1286,7 @@ def generate(
         omitted_parking = list(prog.parking)
         prog = _Program.from_specs([s for s in specs if s not in omitted_parking])
         prog.entrance_frontage = max(MIN_ENTRANCE_FRONTAGE_M, entrance_width + ENTRANCE_CLEARANCE_M)
-        plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.5 * time_budget_s)
+        plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.45 * time_budget_s)
     if plan is None:
         raise PlanningError(f"no valid {template} plan fits this plot")
 

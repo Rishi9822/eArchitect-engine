@@ -483,23 +483,70 @@ PREFERRED_ZONE_ADJACENCY: List[tuple] = [
     ("private", "service"),
 ]
 
-# Canonical preferred room adjacency pairs for adjacency scoring
-PREFERRED_ADJACENCY_PAIRS: List[Tuple[str, str]] = [
-    ("kitchen", "dining"),
-    ("living", "dining"),
-    ("living", "kitchen"),
-    ("bedroom", "toilet"),
-    ("master_bedroom", "toilet"),
-    ("master_bedroom", "dressing"),
-    ("bedroom", "dressing"),
-    ("foyer", "living"),
-    ("kitchen", "utility"),
-    ("kitchen", "store"),
-    ("living", "corridor"),
-    ("bedroom", "corridor"),
-    ("master_bedroom", "corridor"),
-    ("toilet", "corridor"),
-    ("bathroom", "corridor"),
+@dataclass(frozen=True)
+class AdjacencyRelation:
+    """One architectural adjacency rule between two room types.
+
+    kind:           "required" (basic planning logic), "preferred" (good practice)
+                    or "avoid" (rooms that should not share a wall).
+    weight:         importance inside the adjacency score.
+    unless_present: the rule is skipped when a room of this type exists
+                    (kitchen opens onto the living room only if there is no dining room).
+    door:           a door is expected across the shared wall (positive rules only).
+    """
+    a: str
+    b: str
+    kind: str
+    weight: float = 1.0
+    unless_present: Optional[str] = None
+    door: bool = True
+
+
+# The single source of truth for room adjacency: used by the planner to rank
+# plans and by the scorer to grade them.  "corridor" stands for a passage too.
+ADJACENCY_RELATIONS: List[AdjacencyRelation] = [
+    # ── required: the basic logic of a home ───────────────────────────
+    AdjacencyRelation("kitchen", "dining", "required", 3.0),
+    AdjacencyRelation("kitchen", "living", "required", 3.0, unless_present="dining"),
+    AdjacencyRelation("living", "dining", "required", 3.0),
+    AdjacencyRelation("master_bedroom", "toilet", "required", 3.0),
+    AdjacencyRelation("bedroom", "toilet", "required", 2.0),
+    # ── preferred: good practice ──────────────────────────────────────
+    AdjacencyRelation("living", "kitchen", "preferred", 1.0),
+    AdjacencyRelation("foyer", "living", "preferred", 1.5),
+    AdjacencyRelation("kitchen", "utility", "preferred", 1.5),
+    AdjacencyRelation("kitchen", "store", "preferred", 1.0),
+    AdjacencyRelation("master_bedroom", "dressing", "preferred", 1.5),
+    AdjacencyRelation("bedroom", "dressing", "preferred", 0.5),
+    AdjacencyRelation("living", "pooja", "preferred", 1.0),
+    AdjacencyRelation("living", "study", "preferred", 0.5),
+    AdjacencyRelation("living", "verandah", "preferred", 0.5),
+    AdjacencyRelation("parking", "living", "required", 2.0),
+    AdjacencyRelation("living", "corridor", "preferred", 1.0),
+    AdjacencyRelation("bedroom", "corridor", "preferred", 1.0),
+    AdjacencyRelation("master_bedroom", "corridor", "preferred", 1.0),
+    AdjacencyRelation("toilet", "corridor", "preferred", 1.0),
+    AdjacencyRelation("bathroom", "corridor", "preferred", 1.0),
+    # ── avoid: noise, smell, privacy, hygiene ─────────────────────────
+    AdjacencyRelation("kitchen", "toilet", "avoid", 2.0),
+    AdjacencyRelation("kitchen", "bathroom", "avoid", 2.0),
+    AdjacencyRelation("kitchen", "bedroom", "avoid", 1.5),
+    AdjacencyRelation("kitchen", "master_bedroom", "avoid", 1.5),
+    AdjacencyRelation("dining", "toilet", "avoid", 2.0),
+    AdjacencyRelation("dining", "bathroom", "avoid", 2.0),
+    AdjacencyRelation("pooja", "toilet", "avoid", 2.0),
+    AdjacencyRelation("pooja", "bathroom", "avoid", 2.0),
+    AdjacencyRelation("parking", "bedroom", "avoid", 1.5),
+    AdjacencyRelation("parking", "master_bedroom", "avoid", 1.5),
+    AdjacencyRelation("parking", "toilet", "avoid", 1.5),
+]
+
+# Canonical (required + preferred) adjacency pairs, in rule order
+PREFERRED_ADJACENCY_PAIRS: List[Tuple[str, str]] = list(dict.fromkeys(
+    (r.a, r.b) for r in ADJACENCY_RELATIONS if r.kind != "avoid"
+))
+AVOID_ADJACENCY_PAIRS: List[Tuple[str, str]] = [
+    (r.a, r.b) for r in ADJACENCY_RELATIONS if r.kind == "avoid"
 ]
 
 # ─────────────────────────────────────────────

@@ -3,6 +3,19 @@ Shared polygon utility functions.
 
 Geometry helpers used across BSP, wall extraction, and architectural
 element placement.
+
+UNIFIED ANGLE & BEARING CONVENTION:
+- Azimuth / Compass bearing in degrees in [0.0, 360.0).
+- 0° = North (+Y axis)
+- 90° = East (+X axis)
+- 180° = South (-Y axis)
+- 270° = West (-X axis)
+- Angles increase clockwise from North (+Y).
+- Wall bearing: compass angle along the line segment from start to end:
+    dx = x2 - x1, dy = y2 - y1
+    bearing = math.degrees(math.atan2(dx, dy)) % 360
+- Outward normal: unit vector perpendicular to the wall segment pointing
+  away from the room interior / building interior.
 """
 from __future__ import annotations
 
@@ -261,8 +274,11 @@ def polygons_share_boundary(a: Polygon, b: Polygon, min_length: float = 0.01) ->
     """Check if two polygons share a boundary of at least min_length."""
     try:
         inters = a.boundary.intersection(b.boundary)
-        if inters.is_empty:
-            return False
+        if not inters.is_empty and inters.length >= min_length:
+            return True
+        from shapely import snap
+        b_snapped = snap(b, a, 0.02)
+        inters = a.boundary.intersection(b_snapped.boundary)
         return inters.length >= min_length
     except Exception:
         return False
@@ -514,4 +530,90 @@ def clip_acute_corners(
                         slivers.append(sliver)
 
     return ensure_valid(current_poly), slivers
+
+
+def repair_polygon(poly: Polygon) -> Polygon:
+    """
+    Repair a polygon after dead-space carving or clipping:
+    1. Rebuild ring: remove duplicate and near-duplicate consecutive vertices.
+    2. Remove collinear vertices (180-degree vertices).
+    3. make_valid / unary_union to resolve self-intersections or bowties.
+    4. Return the valid Polygon.
+    """
+    if poly is None or poly.is_empty:
+        return poly
+
+    import math
+    from shapely.validation import make_valid
+
+    # If a MultiPolygon or GeometryCollection was passed, extract the largest valid polygon
+    if hasattr(poly, "geoms"):
+        polys = [g for g in poly.geoms if isinstance(g, Polygon) and not g.is_empty]
+        if polys:
+            poly = max(polys, key=lambda p: p.area)
+        else:
+            return poly
+
+    # If invalid, first attempt make_valid
+    if not poly.is_valid:
+        fixed = make_valid(poly)
+        if isinstance(fixed, Polygon) and fixed.is_valid and not fixed.is_empty:
+            poly = fixed
+        elif hasattr(fixed, "geoms"):
+            polys = [g for g in fixed.geoms if isinstance(g, Polygon) and not g.is_empty]
+            if polys:
+                poly = max(polys, key=lambda p: p.area)
+
+    if not hasattr(poly, "exterior"):
+        return poly
+
+    # 1. Clean ring: deduplicate and remove collinear/spur vertices iteratively
+    coords = list(poly.exterior.coords)
+    if coords and coords[0] == coords[-1]:
+        coords = coords[:-1]
+
+    changed = True
+    while changed and len(coords) >= 3:
+        changed = False
+        n = len(coords)
+        simplified = []
+        for i in range(n):
+            p_prev = coords[(i - 1) % n]
+            p_curr = coords[i]
+            p_next = coords[(i + 1) % n]
+            dx1 = p_curr[0] - p_prev[0]
+            dy1 = p_curr[1] - p_prev[1]
+            dx2 = p_next[0] - p_curr[0]
+            dy2 = p_next[1] - p_curr[1]
+            L1 = math.hypot(dx1, dy1)
+            L2 = math.hypot(dx2, dy2)
+            if L1 < 1e-4 or L2 < 1e-4:
+                changed = True
+                continue
+            cross = dx1 * dy2 - dy1 * dx2
+            if abs(cross) / (L1 * L2) < 1e-4:  # collinear or spur reversal
+                changed = True
+                continue
+            simplified.append(p_curr)
+        coords = simplified
+
+    if len(coords) >= 3:
+        coords.append(coords[0])
+        try:
+            candidate = Polygon(coords)
+            if candidate.is_valid and candidate.area >= poly.area * 0.95:
+                poly = candidate
+        except Exception:
+            pass
+
+    if not poly.is_valid:
+        fixed = make_valid(poly)
+        if isinstance(fixed, Polygon):
+            poly = fixed
+        elif hasattr(fixed, "geoms"):
+            polys = [g for g in fixed.geoms if isinstance(g, Polygon)]
+            if polys:
+                poly = max(polys, key=lambda p: p.area)
+
+    return poly
 

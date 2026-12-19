@@ -81,7 +81,7 @@ def score_adjacency(
         or (score, adjacency_breakdown) if return_breakdown is True.
     """
     present_types = {t.lower() for t in room_types.values()}
-    has_corridor = any("corridor" in t.lower() for t in present_types) or bool(corridors)
+    has_corridor = any("corridor" in t.lower() or "passage" in t.lower() for t in present_types) or bool(corridors)
     if has_corridor:
         present_types.add("corridor")
 
@@ -114,6 +114,21 @@ def score_adjacency(
                         if polygons_share_boundary(cpoly, poly, min_length=0.1):
                             rooms_connected_to_corridor[cid].add(rid)
 
+    # Unified polygon lookup including corridors
+    all_polys = dict(room_polygons)
+    if corridor_polygons:
+        for idx, cp in enumerate(corridor_polygons):
+            cid = corridors[idx].get("id", f"corridor_{idx}") if corridors and idx < len(corridors) else f"corridor_{idx}"
+            all_polys[cid] = cp
+    elif corridors:
+        for idx, corr_data in enumerate(corridors):
+            cid = corr_data.get("id", f"corridor_{idx}")
+            cpoly = corr_data.get("polygon")
+            if isinstance(cpoly, Polygon):
+                all_polys[cid] = cpoly
+            elif isinstance(cpoly, list) and len(cpoly) >= 3:
+                all_polys[cid] = Polygon([(p["x"], p["y"]) for p in cpoly])
+
     breakdown: List[Dict[str, Any]] = []
 
     for t_a, t_b in PREFERRED_ADJACENCY_PAIRS:
@@ -127,14 +142,14 @@ def score_adjacency(
         # Find room IDs for type t_a and t_b
         if t_a == "corridor":
             rooms_a = [c.get("id", "corridor_0") for c in (corridors or [])] or [
-                r for r, t in room_types.items() if "corridor" in t.lower()
+                r for r, t in room_types.items() if "corridor" in t.lower() or "passage" in t.lower()
             ]
         else:
             rooms_a = [r for r, t in room_types.items() if t.lower() == t_a]
 
         if t_b == "corridor":
             rooms_b = [c.get("id", "corridor_0") for c in (corridors or [])] or [
-                r for r, t in room_types.items() if "corridor" in t.lower()
+                r for r, t in room_types.items() if "corridor" in t.lower() or "passage" in t.lower()
             ]
         else:
             rooms_b = [r for r, t in room_types.items() if t.lower() == t_b]
@@ -145,16 +160,19 @@ def score_adjacency(
                 if r_a == r_b:
                     continue
 
-                poly_a = room_polygons.get(r_a)
-                poly_b = room_polygons.get(r_b)
+                poly_a = all_polys.get(r_a)
+                poly_b = all_polys.get(r_b)
                 is_adjacent = False
                 if poly_a is not None and poly_b is not None:
                     is_adjacent = polygons_share_boundary(poly_a, poly_b, min_length=0.1)
 
-                # Condition 1: Adjacent AND connected by a door
+                # Condition 1: Adjacent AND connected by a door, or corridor shared boundary
                 if doors is not None:
                     has_door = (r_a, r_b) in door_pairs
-                    if is_adjacent and has_door:
+                    if (is_adjacent and has_door) or (is_adjacent and (t_a == "corridor" or t_b == "corridor")):
+                        achieved = True
+                        break
+                    elif has_door:
                         achieved = True
                         break
                 else:

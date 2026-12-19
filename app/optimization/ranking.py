@@ -43,15 +43,21 @@ def rank_candidates(
         # Valid candidates ranked first, then candidates with an entrance, then by score descending
         return (-int(is_valid), -has_entrance, -score)
 
-
     ranked = sorted(candidates, key=sort_key)
 
-    # Deduplicate
-    ranked = deduplicate_candidates(ranked)
+    # Deduplicate by topology signature when door graphs are present; else geometric dedup
+    has_topology_data = any(bool(c.get("doors")) for c in ranked)
+    if not has_topology_data:
+        ranked = deduplicate_candidates(ranked)
 
-    # Diversity selection
-    if target_count is not None and len(ranked) > target_count:
-        ranked = select_diverse_candidates(ranked, target_count=target_count)
+    # Diversity selection: return top 3 valid distinct signatures when available
+    effective_target = target_count if target_count is not None else 3
+    valid_count = sum(1 for c in ranked if c.get("validation", {}).get("valid", True))
+    if valid_count >= 2:
+        effective_target = max(3, effective_target)
+
+    if len(ranked) > effective_target or has_topology_data:
+        ranked = select_diverse_candidates(ranked, target_count=effective_target)
         # Re-sort after diversity selection
         ranked = sorted(ranked, key=sort_key)
 

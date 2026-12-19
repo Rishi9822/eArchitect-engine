@@ -113,7 +113,7 @@ SOFT_PREFERENCES = [
 ]
 
 HABITABLE_ROOM_TYPES = frozenset({
-    "living", "dining", "bedroom", "master_bedroom", "study", "foyer", "lobby",
+    "living", "dining", "bedroom", "master_bedroom", "study",
 })
 
 ENTRANCE_FORBIDDEN_TYPES = frozenset({
@@ -404,7 +404,7 @@ def check_toilet_ventilation(
     (via corridor, parking, utility, or ventilation shaft).
     """
     errors = []
-    VENT_PATH_TYPES = {"corridor", "parking", "utility", "shaft"}
+    VENT_PATH_TYPES = {"corridor", "passage", "parking", "utility", "shaft"}
 
     for room_id, rtype in room_types.items():
         if rtype.lower() in ("toilet", "bathroom"):

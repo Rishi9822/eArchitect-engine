@@ -408,9 +408,103 @@ def _merge_exterior_collinear_segments(segments: List[dict]) -> List[dict]:
     return result
 
 
+def _merge_interior_collinear_segments(segments: List[dict]) -> List[dict]:
+    """
+    Merge contiguous collinear interior fragments shared by the same two rooms.
+
+    Rotated plans produce floating-point seams that split one party wall into
+    several pieces; doors must see the whole wall, not a fragment of it.
+    """
+    result = list(segments)
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(result)):
+            for j in range(i + 1, len(result)):
+                a, b = result[i], result[j]
+                if frozenset((a.get("room_a"), a.get("room_b"))) != frozenset((b.get("room_a"), b.get("room_b"))):
+                    continue
+                pts_a = [(a["start"]["x"], a["start"]["y"]), (a["end"]["x"], a["end"]["y"])]
+                pts_b = [(b["start"]["x"], b["start"]["y"]), (b["end"]["x"], b["end"]["y"])]
+                line_a, line_b = LineString(pts_a), LineString(pts_b)
+                if line_a.length < 1e-6 or line_b.length < 1e-6:
+                    continue
+                diff = abs((line_bearing(line_a) % 180.0) - (line_bearing(line_b) % 180.0))
+                if min(diff, 180.0 - diff) > COLLINEAR_ANGLE_TOLERANCE:
+                    continue
+                if line_a.distance(line_b) > COLLINEAR_GAP_TOLERANCE:
+                    continue
+                # keep the two farthest endpoints
+                best = max(
+                    ((p, q) for p in pts_a + pts_b for q in pts_a + pts_b),
+                    key=lambda pq: math.hypot(pq[0][0] - pq[1][0], pq[0][1] - pq[1][1]),
+                )
+                merged_line = LineString(best)
+                length = merged_line.length
+                # the merged span must be (almost) exactly covered by the two pieces
+                if length > line_a.length + line_b.length + COLLINEAR_GAP_TOLERANCE:
+                    continue
+                merged = dict(a)
+                merged.update({
+                    "start": {"x": round(best[0][0], 4), "y": round(best[0][1], 4)},
+                    "end": {"x": round(best[1][0], 4), "y": round(best[1][1], 4)},
+                    "length": round(length, 4),
+                    "bearing_deg": round(line_bearing(merged_line), 1),
+                    "orientation": line_orientation(merged_line),
+                })
+                result[i] = merged
+                del result[j]
+                changed = True
+                break
+            if changed:
+                break
+    return result
+
+
 # ─────────────────────────────────────────────
 # CORE EXTRACTION PIPELINE
 # ─────────────────────────────────────────────
+
+def _collinear_shared_segments(poly_a: Polygon, poly_b: Polygon, tol: float = 0.008) -> List[LineString]:
+    """Extract shared collinear wall segments between poly_a and poly_b within tolerance."""
+    from shapely import Point
+    coords_a = list(poly_a.exterior.coords)
+    coords_b = list(poly_b.exterior.coords)
+    segs: List[LineString] = []
+    for ia in range(len(coords_a) - 1):
+        ax0, ay0 = coords_a[ia]
+        ax1, ay1 = coords_a[ia + 1]
+        dx, dy = ax1 - ax0, ay1 - ay0
+        la = math.hypot(dx, dy)
+        if la < MIN_WALL_LENGTH:
+            continue
+        ux, uy = dx / la, dy / la
+        nx, ny = -uy, ux
+        for ib in range(len(coords_b) - 1):
+            bx0, by0 = coords_b[ib]
+            bx1, by1 = coords_b[ib + 1]
+            bdx, bdy = bx1 - bx0, by1 - by0
+            lb = math.hypot(bdx, bdy)
+            if lb < MIN_WALL_LENGTH:
+                continue
+            # Check nearly parallel
+            if abs(ux * (bdy / lb) - uy * (bdx / lb)) > 0.02:
+                continue
+            # Check perpendicular distance of both endpoints of b to infinite line of a
+            d0 = abs((bx0 - ax0) * nx + (by0 - ay0) * ny)
+            d1 = abs((bx1 - ax0) * nx + (by1 - ay0) * ny)
+            if d0 > tol or d1 > tol:
+                continue
+            t0 = (bx0 - ax0) * ux + (by0 - ay0) * uy
+            t1 = (bx1 - ax0) * ux + (by1 - ay0) * uy
+            lo = max(0.0, min(t0, t1))
+            hi = min(la, max(t0, t1))
+            if hi - lo >= MIN_WALL_LENGTH:
+                p0 = (ax0 + lo * ux, ay0 + lo * uy)
+                p1 = (ax0 + hi * ux, ay0 + hi * uy)
+                segs.append(LineString([p0, p1]))
+    return segs
+
 
 def extract_wall_segments(
     room_polygons: List[Polygon],
@@ -528,12 +622,26 @@ def extract_wall_segments(
             if poly_a.is_empty or poly_b.is_empty or not poly_a.is_valid or not poly_b.is_valid:
                 continue
 
-            if not poly_a.intersects(poly_b):
+            if not poly_a.intersects(poly_b) and poly_a.distance(poly_b) > 0.01:
                 continue
 
             try:
                 shared = poly_a.boundary.intersection(poly_b.boundary)
                 linear_parts = _extract_linear_parts(shared)
+                if poly_a.intersection(poly_b).area < 1e-2:
+                    from shapely import snap
+                    b_snap = snap(poly_b, poly_a, 0.01)
+                    snap_parts = _extract_linear_parts(poly_a.boundary.intersection(b_snap.boundary))
+                    a_snap = snap(poly_a, poly_b, 0.01)
+                    snap_parts_a = _extract_linear_parts(a_snap.boundary.intersection(poly_b.boundary))
+                    best_snap = snap_parts if sum(p.length for p in snap_parts) >= sum(p.length for p in snap_parts_a) else snap_parts_a
+                    if sum(p.length for p in best_snap) > sum(p.length for p in linear_parts) + 0.05:
+                        linear_parts = best_snap
+                    col_parts = _collinear_shared_segments(poly_a, poly_b, tol=0.008)
+                    if sum(p.length for p in col_parts) > sum(p.length for p in linear_parts) + 0.05:
+                        linear_parts = col_parts
+                if not linear_parts and poly_a.distance(poly_b) <= 0.015:
+                    linear_parts = _extract_linear_parts(poly_a.buffer(0.012).intersection(poly_b.boundary))
 
                 for line in linear_parts:
                     if not _is_valid_wall_line(line):
@@ -566,6 +674,7 @@ def extract_wall_segments(
                 logger.debug("Error computing shared boundary between %s and %s: %s", room_ids[i], room_ids[j], exc)
 
     # ── 3. Combine and Assign Clean Sequential IDs ───────────────────
+    interior_segments = _merge_interior_collinear_segments(interior_segments)
     all_walls = clean_exterior_segments + interior_segments
 
     for idx, wall in enumerate(all_walls):

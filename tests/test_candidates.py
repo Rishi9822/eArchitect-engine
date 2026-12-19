@@ -21,10 +21,12 @@ class TestCandidates:
         candidates = generate_candidates(poly, specs, candidate_count=3, seed=42)
         # Internal generation produces more candidates for diversity
         assert len(candidates) >= 3
+        # The architect planner is the primary engine; each candidate is a
+        # different variation of it.
         strategies = {c["strategy"] for c in candidates}
-        # At least 3 distinct strategies used
-        assert len(strategies) >= 3
-        # Strategies are from the new set
+        assert strategies == {"architect"}
+        variations = {c["variation"] for c in candidates}
+        assert len(variations) >= 3
         for s in strategies:
             assert s in CANDIDATE_STRATEGIES
 

@@ -289,7 +289,11 @@ class TestPriority6APIIntegration:
         data = resp.json()
         cand = data["candidates"][0]
         m = cand["measurements"]
-        buildable = data["buildable_area"]["area_sqm"]
+        # The rooms occupy the candidate's building envelope (footprint), which may be
+        # smaller than the setback-reduced plot; the rest is reported as open land.
+        buildable = m["buildable_area_sqm"]
+        assert m["site_buildable_area_sqm"] == pytest.approx(data["buildable_area"]["area_sqm"], abs=0.01)
+        assert m["open_land_area_sqm"] == pytest.approx(m["site_buildable_area_sqm"] - buildable, abs=0.01)
 
         carpet = m["carpet_area_sqm"]
         corridor = m.get("corridor_area_sqm", 0.0)

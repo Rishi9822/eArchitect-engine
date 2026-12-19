@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from shapely.geometry import Polygon
 
 from ..config import SQ_M_TO_SQ_FT
-from ..geometry.polygon_utils import aspect_ratio, min_dimension, max_dimension
+from ..geometry.polygon_utils import aspect_ratio, min_dimension, max_dimension, min_polygon_internal_angle, repair_polygon, clip_acute_corners
 from .bsp import RoomSpec, BSPNode
 
 logger = logging.getLogger(__name__)
@@ -94,19 +94,44 @@ def validate_room_assignment(
         if spec is None:
             continue
 
-        poly = leaf.polygon
+        poly = repair_polygon(leaf.polygon)
+        leaf.polygon = poly
         room_polys[room_id] = poly
 
-        # 2a. Polygon validity
-        if not poly.is_valid or poly.is_empty:
+        # 2a. Polygon validity, spurs, and acute internal angles
+        min_ang = min_polygon_internal_angle(poly, ignore_collinear=True)
+
+        if not poly.is_valid or poly.is_empty or min_ang < 1.0:
             result.violations.append(ConstraintViolation(
                 room_id=room_id, room_type=spec.type,
                 constraint="ROOM_VALID_GEOMETRY",
                 required=0, actual=0,
-                message=f"Room '{room_id}' has invalid geometry",
+                message=f"Room '{room_id}' has invalid geometry or spur (min angle {min_ang:.1f}°)",
             ))
             result.valid = False
             continue
+
+        # Reject kitchens and habitable rooms with min internal angle < 60 degrees
+        habitable_or_kitchen = {
+            "living", "dining", "bedroom", "master_bedroom", "study",
+            "foyer", "lobby", "kitchen",
+        }
+        if spec.type.lower() in habitable_or_kitchen and min_ang < 60.0:
+            clipped_poly, slivers = clip_acute_corners(poly, min_angle_deg=60.0)
+            if slivers and clipped_poly.is_valid and min_polygon_internal_angle(clipped_poly, ignore_collinear=True) >= 60.0:
+                poly = repair_polygon(clipped_poly)
+                leaf.polygon = poly
+                room_polys[room_id] = poly
+                min_ang = min_polygon_internal_angle(poly, ignore_collinear=True)
+            else:
+                result.violations.append(ConstraintViolation(
+                    room_id=room_id, room_type=spec.type,
+                    constraint="ROOM_VALID_GEOMETRY",
+                    required=60.0, actual=min_ang,
+                    message=f"Room '{room_id}' ({spec.type}) has min internal angle {min_ang:.1f}° < 60.0°",
+                ))
+                result.valid = False
+                continue
 
         # 2b. Area check
         area_sqm = poly.area

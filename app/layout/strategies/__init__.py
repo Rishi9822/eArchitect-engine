@@ -28,6 +28,8 @@ def dispatch_strategy(
     facing: str = "north",
     variation: Optional[str] = None,
     road_side: str = "front",
+    entrance_width: float = 1.2,
+    time_budget_s: Optional[float] = None,
 ) -> Dict:
     """
     Dispatch to the appropriate strategy generator with the specified variation.
@@ -40,6 +42,7 @@ def dispatch_strategy(
     Falls back to open_plan if the requested strategy fails.
     """
     from . import (
+        architect,
         open_plan,
         central_corridor,
         side_corridor,
@@ -49,6 +52,7 @@ def dispatch_strategy(
     )
 
     strategy_map = {
+        "architect": architect.generate,
         "open_plan": open_plan.generate,
         "central_corridor": central_corridor.generate,
         "side_corridor": side_corridor.generate,
@@ -62,6 +66,24 @@ def dispatch_strategy(
         logger.warning("Unknown strategy '%s'; falling back to open_plan", strategy)
         gen_func = open_plan.generate
         strategy = "open_plan"
+
+    if strategy == "architect":
+        # The architect planner places parking itself, so it skips the BSP carve below.
+        try:
+            result = architect.generate(
+                inner_polygon, specs, rng,
+                facing=facing,
+                variation=variation or "rows_public_front",
+                road_side=road_side,
+                entrance_width=entrance_width,
+                **({"time_budget_s": time_budget_s} if time_budget_s is not None else {}),
+            )
+            result["strategy"] = "architect"
+            result["variation"] = variation or "rows_public_front"
+            return result
+        except architect.PlanningError as exc:
+            logger.info("Architect strategy (var=%s) found no plan: %s", variation, exc)
+            raise
 
     parking_spec = next((s for s in specs if s.type == "parking"), None)
     parking_poly = None

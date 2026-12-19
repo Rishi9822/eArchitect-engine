@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 from shapely.geometry import Polygon
 
 from ..config import ZONE_MAP
-from ..geometry.polygon_utils import polygons_share_boundary
+from ..geometry.polygon_utils import polygons_share_boundary, compute_inscribed_circle_diameter
 
 logger = logging.getLogger(__name__)
 
@@ -149,11 +149,12 @@ def compute_circulation_score(
     Compute weighted composite circulation score and breakdown:
 
       circulation_score = (
-          0.30 * privacy_depth +
+          0.25 * privacy_depth +
           0.25 * public_private_separation +
           0.20 * path_efficiency +
-          0.15 * service_isolation +
-          0.10 * corridor_presence
+          0.10 * service_isolation +
+          0.10 * corridor_presence +
+          0.10 * toilet_access
       )
 
     Returns:
@@ -166,6 +167,8 @@ def compute_circulation_score(
             "path_efficiency": 1.0,
             "service_isolation": 1.0,
             "corridor_presence": 1.0,
+            "toilet_access": 1.0,
+            "bedroom_no_toilet_access": False,
         }
         return 1.0, breakdown
 
@@ -183,6 +186,8 @@ def compute_circulation_score(
             "path_efficiency": 0.0,
             "service_isolation": 0.0,
             "corridor_presence": 0.0,
+            "toilet_access": 0.0,
+            "bedroom_no_toilet_access": True,
         }
         return 0.0, breakdown
 
@@ -196,8 +201,13 @@ def compute_circulation_score(
         return base if base in ZONE_MAP else rid.lower()
 
     # ── 1. privacy_depth (0.30) ───────────────────────────────────────────
-    # Fraction of private rooms (bedroom, master_bedroom, toilet attached to bedroom)
-    # whose shortest path from entrance does NOT pass through another bedroom or kitchen.
+    # Fraction of private rooms whose shortest path from entrance does NOT
+    # pass through another bedroom or kitchen.
+    # Also verifies that:
+    # (a) Every bedroom has an attached toilet OR a common toilet reachable without
+    #     passing through another bedroom.
+    # (b) At least one toilet is reachable from the public zone or corridor.
+    # (c) Max 1 attached toilet per bedroom unless bedrooms < toilets.
     private_rooms: Set[str] = set()
     attached_toilets: Dict[str, str] = {}  # toilet_id -> parent_bedroom_id
 
@@ -224,6 +234,67 @@ def compute_circulation_score(
             if zone == "private" or rtype in ("bedroom", "master_bedroom", "study", "dressing"):
                 private_rooms.add(rid)
 
+    bedrooms = [r for r in room_ids if get_rtype(r) in ("bedroom", "master_bedroom")]
+    toilets = [r for r in room_ids if get_rtype(r) in ("toilet", "bathroom")]
+    public_rooms = [r for r in room_ids if ZONE_MAP.get(get_rtype(r)) == "public" or get_rtype(r) in ("living", "dining", "foyer", "lobby")]
+
+    def _can_reach_without(start: str, target: str, forbidden_intermediate: Set[str]) -> bool:
+        if start == target:
+            return True
+        q = deque([[start]])
+        visited_nodes = {start}
+        while q:
+            path_nodes = q.popleft()
+            curr = path_nodes[-1]
+            if curr == target:
+                return True
+            for nbr in graph.get(curr, set()):
+                if nbr == "ENTRANCE":
+                    continue
+                if nbr not in visited_nodes:
+                    if nbr in forbidden_intermediate and nbr != target:
+                        continue
+                    visited_nodes.add(nbr)
+                    q.append(path_nodes + [nbr])
+        return False
+
+    # Check (a): each bedroom can reach at least one toilet without passing through another bedroom
+    bedroom_toilet_ok: Dict[str, bool] = {}
+    for b in bedrooms:
+        other_beds = set(bedrooms) - {b}
+        bedroom_toilet_ok[b] = any(_can_reach_without(b, t, other_beds) for t in toilets) if toilets else True
+
+    # Check (b): at least one toilet reachable from public zone or corridor without passing through a bedroom
+    attached_toilets_set: set = set()
+    for t in toilets:
+        nbrs = graph.get(t, set()) - {"ENTRANCE"}
+        bed_nbrs = [n for n in nbrs if get_rtype(n) in ("bedroom", "master_bedroom")]
+        if len(bed_nbrs) == 1 and len(nbrs) == 1:
+            attached_toilets_set.add(t)
+
+    all_toilets_attached = toilets and (attached_toilets_set == set(toilets))
+
+    if (len(bedrooms) <= 1 and all_toilets_attached) or not public_rooms or not toilets:
+        public_toilet_ok = True
+    else:
+        # Also include corridor nodes as public starting points
+        corridor_nodes = [n for n in graph if get_rtype(n) == "corridor" or "corridor" in n.lower()]
+        start_nodes = list(set(public_rooms) | set(corridor_nodes))
+        public_toilet_ok = any(
+            _can_reach_without(p, t, set(bedrooms))
+            for p in start_nodes for t in toilets
+        )
+
+    # Check (c): max 1 attached toilet per bedroom unless bedrooms < toilets
+    attached_per_bed: Dict[str, int] = defaultdict(int)
+    for t in toilets:
+        nbrs = graph.get(t, set()) - {"ENTRANCE"}
+        bed_nbrs = [n for n in nbrs if get_rtype(n) in ("bedroom", "master_bedroom")]
+        if len(bed_nbrs) == 1 and len(nbrs) == 1:
+            attached_per_bed[bed_nbrs[0]] += 1
+
+    toilet_hoarding = (len(bedrooms) >= len(toilets)) and any(count > 1 for count in attached_per_bed.values())
+
     if not private_rooms:
         privacy_depth = 1.0
     else:
@@ -245,7 +316,12 @@ def compute_circulation_score(
             if not violates:
                 satisfied += 1
 
-        privacy_depth = satisfied / len(private_rooms)
+        base_privacy = satisfied / len(private_rooms)
+        bed_ratio = (sum(bedroom_toilet_ok.values()) / len(bedrooms)) if (bedrooms and toilets) else 1.0
+        pub_factor = 1.0 if public_toilet_ok else 0.5
+        hoard_factor = 0.7 if toilet_hoarding else 1.0
+
+        privacy_depth = base_privacy * bed_ratio * pub_factor * hoard_factor
 
     # ── 2. public_private_separation (0.25) ───────────────────────────────
     # Mean distance (in door hops) from entrance to private rooms minus mean
@@ -294,8 +370,12 @@ def compute_circulation_score(
     # ── 4. service_isolation (0.15) ───────────────────────────────────────
     # Kitchen and toilets do NOT lie on the shortest path between entrance and
     # any bedroom.
+    # Sanitary service access must not violate bedroom privacy (public zone must
+    # not traverse bedrooms to reach service toilets; bedrooms must not traverse
+    # other bedrooms to reach toilets).
     # Score: 1.0 if zero violations; subtract 0.35 per violation down to 0.0.
     bedrooms = [r for r in room_ids if get_rtype(r) in ("bedroom", "master_bedroom")]
+    toilets = [r for r in room_ids if get_rtype(r) in ("toilet", "bathroom")]
 
     service_violations = 0
     for b in bedrooms:
@@ -309,6 +389,14 @@ def compute_circulation_score(
                 service_violations += 1
                 break
 
+    # Sanitary service isolation violations:
+    if toilets and not public_toilet_ok:
+        service_violations += 1
+    if toilets and bedrooms:
+        service_violations += len([b for b, ok in bedroom_toilet_ok.items() if not ok])
+    if toilet_hoarding:
+        service_violations += 1
+
     service_isolation = max(0.0, 1.0 - 0.35 * service_violations)
 
     # ── 5. corridor_presence (0.10) ───────────────────────────────────────
@@ -317,23 +405,66 @@ def compute_circulation_score(
     #   corridor absent: capped at 0.4
     # Else (small apartment, <6 rooms): 1.0
     has_corr = False
-    for node in graph:
-        ntype = get_rtype(node)
-        if ntype == "corridor" or "corridor" in node.lower():
-            if node in distances:
-                has_corr = True
-                break
-    if corridors and not has_corr:
+    is_triangular_wedge = False
+
+    if corridors:
         for corr in corridors:
             cid = corr.get("id")
-            if cid and cid in distances:
-                has_corr = True
-                break
+            cpoly = corr.get("polygon")
+            if isinstance(cpoly, list) and len(cpoly) >= 3:
+                cpoly = Polygon([(p["x"], p["y"]) for p in cpoly])
+            elif not isinstance(cpoly, Polygon):
+                cpoly = None
 
-    if len(room_ids) >= 6 and len(private_rooms) >= 3:
+            if cpoly and cpoly.is_valid and not cpoly.is_empty:
+                # Check if triangular wedge: 3 exterior vertices
+                coords = list(cpoly.exterior.coords)[:-1]
+                if len(coords) == 3:
+                    is_triangular_wedge = True
+
+                # Check inscribed circle diameter >= 1.0 m
+                inscribed_diam = compute_inscribed_circle_diameter(cpoly)
+                if inscribed_diam < 1.0:
+                    is_triangular_wedge = True
+                elif not cid or cid in distances:
+                    has_corr = True
+            elif cid and cid in distances:
+                has_corr = True
+    else:
+        for node in graph:
+            ntype = get_rtype(node)
+            if ntype in ("corridor", "passage") or "corridor" in node.lower() or "passage" in node.lower():
+                if node in distances:
+                    has_corr = True
+                    break
+
+    if is_triangular_wedge and not has_corr:
+        corridor_presence = 0.0
+    elif len(room_ids) >= 6 and len(private_rooms) >= 3:
         corridor_presence = 1.0 if has_corr else 0.4
     else:
         corridor_presence = 1.0
+
+    # ── 6. toilet_access (0.10) ─────────────────────────────────────────
+    # Fraction of bedrooms with toilet access (attached or common reachable
+    # without crossing another bedroom). Hard gate flag if any bedroom fails.
+    if bedrooms and toilets:
+        beds_with_access = sum(1 for b, ok in bedroom_toilet_ok.items() if ok)
+        toilet_access_score = beds_with_access / len(bedrooms)
+    else:
+        toilet_access_score = 1.0
+
+    # Public toilet reachability penalty
+    if not public_toilet_ok:
+        toilet_access_score *= 0.5
+
+    # Hoarding penalty
+    if toilet_hoarding:
+        toilet_access_score *= 0.7
+
+    any_bedroom_no_access = bedrooms and toilets and any(
+        not ok for ok in bedroom_toilet_ok.values()
+    )
 
     breakdown = {
         "privacy_depth": round(privacy_depth, 4),
@@ -341,14 +472,17 @@ def compute_circulation_score(
         "path_efficiency": round(path_efficiency, 4),
         "service_isolation": round(service_isolation, 4),
         "corridor_presence": round(corridor_presence, 4),
+        "toilet_access": round(toilet_access_score, 4),
+        "bedroom_no_toilet_access": bool(any_bedroom_no_access),
     }
 
     raw_score = (
-        0.30 * privacy_depth +
+        0.25 * privacy_depth +
         0.25 * public_private_separation +
         0.20 * path_efficiency +
-        0.15 * service_isolation +
-        0.10 * corridor_presence
+        0.10 * service_isolation +
+        0.10 * corridor_presence +
+        0.10 * toilet_access_score
     )
     score = round(max(0.0, min(1.0, raw_score)), 4)
 
@@ -457,7 +591,6 @@ def analyze_circulation(
         "dead_ends": dead_ends,
         "graph_edges": edge_count,
         "score": round(score, 4),
-        "breakdown": breakdown,
         "circulation_breakdown": breakdown,
     }
 

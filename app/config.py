@@ -7,8 +7,14 @@ anywhere else in the codebase.
 
 Environment variables (all optional):
     ENGINE_ALLOWED_ORIGINS  — comma-separated list of CORS origins
+                              (default: local dev origins; "*" allows any origin
+                              but never together with credentials)
     ENGINE_LOG_LEVEL        — logging level (default: INFO)
-    ENGINE_VERSION          — semver string (default: 2.0.0)
+    ENGINE_VERSION          — semver string (default: 2.1.0)
+    ENGINE_BUILD            — build identifier (default: git sha + UTC time)
+    ENGINE_REQUEST_TIMEOUT_S — wall-clock limit per generate request (default: 60)
+    ENGINE_MAX_CONCURRENT   — layouts computed at once (default: 4)
+    ENGINE_HOST / ENGINE_PORT / ENGINE_RELOAD — only for `python -m app.main`
 """
 from __future__ import annotations
 
@@ -31,18 +37,61 @@ CU_FT_TO_M3: float = 1.0 / M3_TO_CU_FT
 # ENGINE METADATA
 # ─────────────────────────────────────────────
 
-ENGINE_VERSION: str = os.getenv("ENGINE_VERSION", "2.0.0")
+ENGINE_VERSION: str = os.getenv("ENGINE_VERSION", "2.1.0")
 ENGINE_NAME: str = "eArchitect Geometry Engine"
+RULES_VERSION: str = "2.1.0"
+
+
+def get_engine_build() -> str:
+    """Return '<git_sha>+<utc_timestamp>' for build traceability."""
+    import subprocess
+    from datetime import datetime, timezone
+
+    sha = "unknown"
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+        ).strip() or "unknown"
+    except Exception:
+        pass
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f"{sha}+{ts}"
+
+
+ENGINE_BUILD: str = os.getenv("ENGINE_BUILD") or get_engine_build()
 
 # ─────────────────────────────────────────────
 # CORS
 # ─────────────────────────────────────────────
 
+DEFAULT_ALLOWED_ORIGINS: List[str] = [
+    "http://localhost:3000", "http://127.0.0.1:3000",
+    "http://localhost:5173", "http://127.0.0.1:5173",
+]
+
+
 def get_allowed_origins() -> List[str]:
-    raw = os.getenv("ENGINE_ALLOWED_ORIGINS", "*")
+    raw = os.getenv("ENGINE_ALLOWED_ORIGINS")
+    if raw is None or not raw.strip():
+        return list(DEFAULT_ALLOWED_ORIGINS)
     if raw.strip() == "*":
         return ["*"]
     return [o.strip() for o in raw.split(",") if o.strip()]
+
+
+def _env_number(name: str, default: float, minimum: float) -> float:
+    try:
+        return max(minimum, float(os.getenv(name, default)))
+    except ValueError:
+        return default
+
+
+REQUEST_TIMEOUT_S: float = _env_number("ENGINE_REQUEST_TIMEOUT_S", 60.0, 1.0)
+MAX_CONCURRENT_LAYOUTS: int = int(_env_number("ENGINE_MAX_CONCURRENT", 4, 1))
 
 # ─────────────────────────────────────────────
 # LOGGING
@@ -107,13 +156,17 @@ ZONE_MAP: Dict[str, str] = {
     "dining": "public",
     "foyer": "public",
     "lobby": "public",
+    "verandah": "public",
+    "pooja": "public",
+    "passage": "public",
+    "corridor": "public",
     "bedroom": "private",
     "master_bedroom": "private",
     "study": "private",
     "dressing": "private",
     "kitchen": "service",
-    "toilet": "private",
-    "bathroom": "private",
+    "toilet": "service",
+    "bathroom": "service",
     "utility": "service",
     "store": "service",
     "parking": "parking",
@@ -126,6 +179,83 @@ ZONE_RATIOS: Dict[str, float] = {
     "private": 0.40,
     "service": 0.18,
     "parking": 0.07,
+}
+
+# ─────────────────────────────────────────────
+# ROOM SIZE CAPS & PROGRAM SPECS (IN SQ METRES)
+# ─────────────────────────────────────────────
+MAX_GROUND_COVERAGE: float = float(os.getenv("MAX_GROUND_COVERAGE", "0.75"))
+
+ROOM_PROGRAM_SPECS: Dict[str, Dict[str, float]] = {
+    "living": {"min": 14.0, "preferred_min": 18.0, "preferred_max": 22.0, "max": 26.0, "min_width": 3.0, "max_aspect": 2.5},
+    "dining": {"min": 8.0, "preferred_min": 10.0, "preferred_max": 12.0, "max": 14.0, "min_width": 2.4, "max_aspect": 2.5},
+    "kitchen": {"min": 7.0, "preferred_min": 9.0, "preferred_max": 11.0, "max": 12.0, "min_width": 2.0, "max_aspect": 3.0},
+    "master_bedroom": {"min": 12.0, "preferred_min": 14.0, "preferred_max": 16.0, "max": 18.0, "min_width": 2.8, "max_aspect": 2.5},
+    "bedroom": {"min": 10.0, "preferred_min": 11.0, "preferred_max": 13.0, "max": 15.0, "min_width": 2.4, "max_aspect": 2.5},
+    "attached_toilet": {"min": 3.5, "preferred_min": 4.0, "preferred_max": 4.0, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
+    "common_toilet": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 3.2, "max": 4.0, "min_width": 1.2, "max_aspect": 3.5},
+    "toilet": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 4.0, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
+    "bathroom": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 4.0, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
+    "passage": {"min": 1.2, "preferred_min": 2.0, "preferred_max": 8.0, "max": 25.0, "min_width": 1.0, "max_aspect": 15.0},
+    "corridor": {"min": 1.2, "preferred_min": 2.0, "preferred_max": 8.0, "max": 25.0, "min_width": 1.0, "max_aspect": 15.0},
+    "parking": {"min": 15.0, "preferred_min": 16.5, "preferred_max": 16.5, "max": 20.0, "min_width": 2.5, "max_aspect": 3.0},
+    "foyer": {"min": 3.0, "preferred_min": 3.5, "preferred_max": 5.0, "max": 8.0, "min_width": 1.4, "max_aspect": 3.0},
+    "utility": {"min": 3.0, "preferred_min": 3.5, "preferred_max": 5.0, "max": 8.0, "min_width": 1.2, "max_aspect": 3.5},
+    "store": {"min": 1.5, "preferred_min": 3.0, "preferred_max": 5.0, "max": 8.0, "min_width": 0.9, "max_aspect": 3.5},
+    "pooja": {"min": 2.0, "preferred_min": 2.5, "preferred_max": 3.0, "max": 5.0, "min_width": 1.1, "max_aspect": 2.5},
+    "verandah": {"min": 1.5, "preferred_min": 3.0, "preferred_max": 15.0, "max": 25.0, "min_width": 1.0, "max_aspect": 8.0},
+    "study": {"min": 8.0, "preferred_min": 9.0, "preferred_max": 12.0, "max": 16.0, "min_width": 2.4, "max_aspect": 2.5},
+}
+
+# ── Room-size preference ─────────────────────────────────────────────
+# "generous" lets habitable and service rooms grow towards (and past) the
+# standard maximum so that a house can use more of a large plot.  Toilets,
+# parking, passages and the pooja room keep their standard sizes.
+SPACIOUSNESS_FACTORS: Dict[str, float] = {"standard": 1.0, "generous": 1.3}
+ENLARGEABLE_ROOM_TYPES = frozenset({
+    "living", "dining", "kitchen", "bedroom", "master_bedroom", "study",
+    "utility", "store", "foyer",
+})
+
+
+def size_factor(room_type: str, spaciousness: Optional[str] = None) -> float:
+    """Area multiplier for ``room_type`` under the requested room-size preference."""
+    if room_type.lower() not in ENLARGEABLE_ROOM_TYPES:
+        return 1.0
+    return SPACIOUSNESS_FACTORS.get(spaciousness or "standard", 1.0)
+
+
+def scaled_program_specs(spaciousness: Optional[str] = None) -> Dict[str, Dict[str, float]]:
+    """``ROOM_PROGRAM_SPECS`` with the size ceiling raised for enlargeable rooms."""
+    if not spaciousness or spaciousness == "standard":
+        return ROOM_PROGRAM_SPECS
+    out: Dict[str, Dict[str, float]] = {}
+    for rtype, spec in ROOM_PROGRAM_SPECS.items():
+        f = size_factor(rtype, spaciousness)
+        out[rtype] = dict(spec) if f == 1.0 else {
+            **spec,
+            "max": spec["max"] * f,
+            "preferred_max": spec["preferred_max"] * f,
+        }
+    return out
+
+
+ROOM_AREA_CAPS_SQM: Dict[str, Tuple[float, float]] = {
+    "toilet": (2.8, 5.0),
+    "bathroom": (2.8, 5.0),
+    "kitchen": (7.0, 12.0),
+    "dining": (8.0, 14.0),
+    "bedroom": (10.0, 15.0),
+    "master_bedroom": (12.0, 18.0),
+    "living": (14.0, 26.0),
+    "parking": (15.0, 20.0),
+    "utility": (3.0, 8.0),
+    "store": (1.5, 8.0),
+    "study": (8.0, 16.0),
+    "foyer": (3.0, 8.0),
+    "pooja": (2.0, 5.0),
+    "verandah": (1.5, 25.0),
+    "balcony": (3.0, 10.0),
 }
 
 # ─────────────────────────────────────────────
@@ -151,21 +281,21 @@ class RoomTypeDefaults:
 ROOM_TYPE_DEFAULTS: Dict[str, RoomTypeDefaults] = {
     "living": RoomTypeDefaults(
         min_area_sqft=150, min_width_ft=10, min_length_ft=12,
-        preferred_aspect_ratio=1.8, max_aspect_ratio=3.0,
+        preferred_aspect_ratio=1.8, max_aspect_ratio=2.5,
         requires_exterior_wall=True, requires_natural_light=True,
         requires_ventilation=True,
         default_door_width_m=0.9, default_window_width_m=1.5,
     ),
     "dining": RoomTypeDefaults(
         min_area_sqft=100, min_width_ft=8, min_length_ft=10,
-        preferred_aspect_ratio=1.8, max_aspect_ratio=3.0,
+        preferred_aspect_ratio=1.8, max_aspect_ratio=2.5,
         requires_exterior_wall=True, requires_natural_light=True,
         requires_ventilation=True,
         default_door_width_m=0.9, default_window_width_m=1.2,
     ),
     "bedroom": RoomTypeDefaults(
         min_area_sqft=120, min_width_ft=10, min_length_ft=10,
-        preferred_aspect_ratio=2.0, max_aspect_ratio=3.0,
+        preferred_aspect_ratio=1.8, max_aspect_ratio=2.5,
         requires_exterior_wall=True, requires_natural_light=True,
         requires_ventilation=True,
         default_door_width_m=0.9, default_window_width_m=1.2,
@@ -243,6 +373,7 @@ PARKING_FIXED_AREA_SQM: float = 16.5        # 3.0m x 5.5m = 16.5 sqm (~177 sqft)
 # ─────────────────────────────────────────────
 
 MAIN_ENTRANCE_WIDTH_M: float = 1.2
+MAX_MAIN_ENTRANCE_WIDTH_M: float = 2.4     # a double-leaf door; wider requests are clamped
 DEFAULT_DOOR_WIDTH_M: float = 0.9
 TOILET_DOOR_WIDTH_M: float = 0.75
 PARKING_SHUTTER_WIDTH_M: float = 2.4
@@ -403,9 +534,15 @@ DEAD_SPACE_PENALTIES: Dict[str, float] = {
 
 DEFAULT_CANDIDATE_COUNT: int = 1
 MAX_CANDIDATE_COUNT: int = 12
-INTERNAL_CANDIDATE_COUNT: int = 15         # Generate more internally, return top N
+INTERNAL_CANDIDATE_COUNT: int = 19         # Generate more internally, return top N
 
 STRATEGY_VARIATIONS: Dict[str, List[str]] = {
+    "architect": [
+        "rows_public_front", "cols_central_passage", "spine_hub",
+        "rows_living_hub", "rows_public_front_mirror", "cols_central_passage_mirror",
+        "spine_hub_mirror", "rows_living_hub_mirror",
+        "strip_side_passage", "strip_side_passage_mirror",
+    ],
     "public_private": ["left_private", "right_private", "reversed"],
     "service_core": ["left_core", "right_core", "central_core"],
     "side_corridor": ["left_corridor", "right_corridor"],

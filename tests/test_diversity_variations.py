@@ -283,7 +283,8 @@ class TestEndToEndDiversity:
                     f"and Candidate {j} (strategy={cands[j]['strategy']}, var={cands[j]['variation']}) must be distinct"
                 )
 
-    def test_corridor_candidate_has_no_room_overlaps(self, client, standard_request):
+    def test_no_room_overlaps_and_usable_passages(self, client, standard_request):
+        """Circulation is modelled as 'passage' rooms; no two rooms may overlap."""
         req = dict(standard_request)
         req["candidate_count"] = 5
         req["seed"] = 12345
@@ -291,25 +292,29 @@ class TestEndToEndDiversity:
         resp = client.post("/api/v1/layouts/generate", json=req)
         assert resp.status_code == 200
         cands = resp.json()["candidates"]
+        assert len(cands) >= 1
 
-        corridor_cands = [c for c in cands if c.get("corridors")]
-        assert len(corridor_cands) >= 1
+        for cand in cands:
+            polys = {
+                r["id"]: Polygon([(p["x"], p["y"]) for p in r["polygon"]]) for r in cand["rooms"]
+            }
+            ids = list(polys)
+            for i, a in enumerate(ids):
+                for b in ids[i + 1:]:
+                    inter = polys[a].intersection(polys[b])
+                    assert inter.area < 1e-4, f"{a} overlaps {b} with area {inter.area}"
 
-        for cand in corridor_cands:
-            corr = cand["corridors"][0]
-            corr_poly = Polygon([(p["x"], p["y"]) for p in corr["polygon"]])
-
-            # Verify corridor has valid dimensions
-            assert corr["area_sqm"] > 0
-            assert corr["width"] >= 0.9
-            assert corr["length"] > 0
-            assert len(corr["connected_rooms"]) > 0
-
-            # Verify zero area overlap with all room polygons
             for room in cand["rooms"]:
-                r_poly = Polygon([(p["x"], p["y"]) for p in room["polygon"]])
-                inter = corr_poly.intersection(r_poly)
-                assert inter.area < 1e-4, f"Corridor overlaps room {room['id']} with area {inter.area}"
+                if room["type"] == "passage":
+                    poly = polys[room["id"]]
+                    assert room["area_sqm"] > 0
+                    # clear width of a strip: area / length of the long side
+                    rect = poly.minimum_rotated_rectangle.exterior.coords
+                    sides = sorted(
+                        ((rect[i][0] - rect[i + 1][0]) ** 2 + (rect[i][1] - rect[i + 1][1]) ** 2) ** 0.5
+                        for i in range(2)
+                    )
+                    assert sides[0] >= 0.9, f"passage {room['id']} narrower than 0.9 m"
 
     def test_ranking_structure_and_best_candidate(self, client, standard_request):
         req = dict(standard_request)

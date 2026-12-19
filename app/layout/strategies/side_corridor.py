@@ -44,10 +44,12 @@ def generate(
     )
 
     if corridor_poly is None or main_region is None:
+        # Fallback: cannot build defining element -> mark fallback
         from .open_plan import generate as open_plan_gen
         result = open_plan_gen(inner_polygon, specs, rng, facing)
-        result["strategy"] = "side_corridor"
-        result["variation"] = variation
+        result["strategy"] = "fallback"
+        result["is_fallback"] = True
+        result["variation"] = f"{variation}_fallback"
         return result
 
     # BSP on the main region
@@ -69,7 +71,7 @@ def generate(
         zone_rooms = rooms_by_zone.get(zone, [])
         if not zone_rooms:
             continue
-        root = recursive_bsp(zone_poly, zone_rooms, depth=0, rng=region_rng)
+        root = recursive_bsp(zone_poly, zone_rooms, depth=0, rng=region_rng, inner_polygon=inner_polygon)
         leaves = collect_leaves(root)
         for leaf in leaves:
             if leaf.room is not None:

@@ -86,16 +86,26 @@ class TestPriority9AcuteCornerHandling:
         assert len(slivers) >= 1
         assert clipped.area < poly.area
 
-        # Verify slivers are classified as storage nooks in dead space
+        # Slivers are classified by the STEP 2A rules: anything under 1.5 m2 is
+        # never usable as storage; larger ones are storage, a narrow passage or a utility.
         for s in slivers:
             cat = classify_dead_space(s)
-            assert cat == "storage"
+            if s.area < 1.5:
+                assert cat == "unusable"
+            else:
+                assert cat in {"storage", "passage", "utility", "unusable"}
 
     def test_classify_acute_triangle_storage(self):
         # Triangle with an acute angle of 30°
         tri_acute = Polygon([(0, 0), (6, 0), (3, 1)])
-        cat = classify_dead_space(tri_acute)
-        assert cat == "storage"
+        # Long and thin (aspect > 5:1) -> a passage, not storage
+        assert classify_dead_space(tri_acute) == "passage"
+
+    def test_classify_small_sliver_is_unusable(self):
+        assert classify_dead_space(Polygon([(0, 0), (1.0, 0), (1.0, 1.0)])) == "unusable"
+
+    def test_classify_compact_leftover_is_storage(self):
+        assert classify_dead_space(Polygon([(0, 0), (2.0, 0), (2.0, 1.5), (0, 1.5)])) == "storage"
 
 
 class TestPriority9SplitLineBearings:

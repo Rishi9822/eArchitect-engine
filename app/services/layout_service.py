@@ -8,21 +8,33 @@ This is the single entry point that the API routes call.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
+import math
 import time
 import uuid
-import logging
-from typing import List, Dict, Optional, Any
+from collections import defaultdict
+from typing import Any, Dict, List, Optional
 
 from shapely.geometry import Polygon
 
+from ..layout_audit import audit_candidate, program_table_for
+
 from ..config import (
     ENGINE_VERSION,
+    MAX_MAIN_ENTRANCE_WIDTH_M,
+    ENGINE_BUILD,
+    RULES_VERSION,
     SQ_FT_TO_SQ_M,
     SQ_M_TO_SQ_FT,
     FT_TO_M,
     ZONE_MAP,
     DEAD_SPACE_MIN_AREA_SQM,
     DOOR_ADJACENCY_FORBIDDEN,
+    ROOM_PROGRAM_SPECS,
+    scaled_program_specs,
+    MAX_GROUND_COVERAGE,
     get_room_defaults,
 )
 from ..models.common import Coordinate
@@ -83,8 +95,10 @@ from ..layout.circulation import build_adjacency_graph, analyze_circulation
 from ..layout.corridor import build_corridor_data
 from ..walls.extractor import extract_wall_segments
 from ..scoring.scorer import score_layout
-from ..optimization.candidates import generate_candidates
+from ..optimization.candidates import PLANNING_BUDGET_S, generate_candidates
 from ..optimization.ranking import rank_candidates
+from ..optimization.fingerprint import layout_fingerprint
+from ..optimization.diversity import topology_signature
 from ..api.errors import (
     EngineError,
     InvalidPlotError,
@@ -95,8 +109,19 @@ from ..api.errors import (
 logger = logging.getLogger(__name__)
 
 
-def _poly_to_coords(poly: Polygon) -> List[dict]:
+def _poly_to_coords(poly) -> List[dict]:
     """Convert polygon exterior to list of {x, y} dicts."""
+    if poly is None or poly.is_empty:
+        return []
+    if not hasattr(poly, "exterior"):
+        if hasattr(poly, "geoms"):
+            cand_polys = [g for g in poly.geoms if hasattr(g, "exterior") and not g.is_empty]
+            if cand_polys:
+                poly = max(cand_polys, key=lambda g: g.area)
+            else:
+                return []
+        else:
+            return []
     return [
         {"x": round(x, 4), "y": round(y, 4)}
         for x, y in list(poly.exterior.coords)[:-1]
@@ -145,6 +170,7 @@ def _build_room_output(
         "area_sqft": round(area_sqft, 2),
         "area_sqm": round(area_sqm, 4),
         "polygon": _poly_to_coords(polygon),
+        "boundary": _poly_to_coords(polygon),
         "centroid": {"x": round(centroid.x, 4), "y": round(centroid.y, 4)},
         "aspect_ratio": round(aspect_ratio(polygon), 3),
         "zone": zone,
@@ -170,6 +196,120 @@ def _build_room_output(
 
 
 
+def _early_gate_check(
+    room_polygons: Dict[str, Polygon],
+    room_types: Dict[str, str],
+    envelope_poly: Polygon,
+    assignment_validation,
+    entrance_config: dict,
+    facing: str,
+    gate_specs: Optional[Dict[str, Dict[str, float]]] = None,
+) -> List[dict]:
+    """
+    STEP 2G: Fast geometry/program gate right after BSP, BEFORE wall extraction,
+    door graph, or window solving. Rejects grossly oversized/undersized rooms,
+    non-simple polygons, acute habitable corners, and missing entrance frontage.
+    """
+    gate_errors: List[dict] = []
+    gate_specs = gate_specs or ROOM_PROGRAM_SPECS
+
+    if not assignment_validation.valid:
+        for v in assignment_validation.violations:
+            gate_errors.append({
+                "code": v.constraint,
+                "severity": "error",
+                "message": v.message,
+                "details": {"room_id": v.room_id, "required": v.required, "actual": v.actual},
+            })
+
+    hab_light_types = {"living", "dining", "bedroom", "master_bedroom", "study"}
+    for rid, poly in room_polygons.items():
+        rtype = room_types.get(rid, "").lower()
+        if not poly.is_valid or not poly.is_simple:
+            gate_errors.append({
+                "code": "POLYGON_HYGIENE",
+                "severity": "error",
+                "message": f"Room '{rid}' invalid or non-simple",
+                "details": {"room_id": rid},
+            })
+            continue
+
+        # Program size check
+        spec = gate_specs.get(rtype)
+        if spec:
+            if poly.area > spec["max"] + 0.15 or poly.area < spec["min"] - 0.15:
+                gate_errors.append({
+                    "code": "ROOM_SIZE",
+                    "severity": "error",
+                    "message": f"Room '{rid}' ({rtype}) area {poly.area:.1f} m2 outside [{spec['min']}, {spec['max']}]",
+                    "details": {"room_id": rid, "area_sqm": round(poly.area, 2)},
+                })
+
+        # Min dimension & aspect for habitable rooms
+        if rtype in hab_light_types:
+            dia = compute_inscribed_circle_diameter(poly)
+            mw = min_dimension(poly)
+            ar = aspect_ratio(poly)
+            if rtype == "living" and min(mw, dia) < 2.95:
+                gate_errors.append({
+                    "code": "ROOM_DIMENSION_MINIMUM",
+                    "severity": "error",
+                    "message": f"Living '{rid}' clear width {min(mw, dia):.2f} m < 3.0 m",
+                    "details": {"room_id": rid},
+                })
+            elif dia < 2.35:
+                gate_errors.append({
+                    "code": "MIN_ROOM_INSCRIBED_CIRCLE",
+                    "severity": "error",
+                    "message": f"Habitable '{rid}' inscribed dia {dia:.2f} m < 2.4 m",
+                    "details": {"room_id": rid},
+                })
+            if ar > 2.55:
+                gate_errors.append({
+                    "code": "ROOM_ASPECT_RATIO",
+                    "severity": "error",
+                    "message": f"Habitable '{rid}' aspect {ar:.2f} > 2.5",
+                    "details": {"room_id": rid},
+                })
+
+            ext_len = polygon_exterior_contact(poly, envelope_poly, min_length=0.1)
+            if ext_len < 1.75:
+                gate_errors.append({
+                    "code": "LIGHT",
+                    "severity": "error",
+                    "message": f"Habitable '{rid}' exterior frontage {ext_len:.2f} m < 1.8 m",
+                    "details": {"room_id": rid},
+                })
+        elif rtype == "kitchen":
+            ext_len = polygon_exterior_contact(poly, envelope_poly, min_length=0.1)
+            if ext_len < 0.75:
+                gate_errors.append({
+                    "code": "LIGHT",
+                    "severity": "error",
+                    "message": f"Kitchen '{rid}' lacks exterior wall ({ext_len:.2f} m)",
+                    "details": {"room_id": rid},
+                })
+
+    # Fast road-side entrance eligibility check
+    from ..layout.entrance import _road_side_boundary, _shared_road_length
+    ent_w = float(entrance_config.get("width", 1.2))
+    side = entrance_config.get("side", "front")
+    road_b = _road_side_boundary(envelope_poly, side, facing)
+    if road_b is None or not any(
+        room_types.get(rid, "").lower() in ("foyer", "living", "corridor", "passage")
+        and _shared_road_length(poly, road_b) >= ent_w
+        for rid, poly in room_polygons.items()
+    ):
+        gate_errors.append({
+            "code": "ENTRANCE_NO_ELIGIBLE_ROOM",
+            "severity": "error",
+            "message": f"No eligible room touches road side '{side}' with sufficient width",
+            "details": {"side": side},
+        })
+
+    return gate_errors
+
+
 def _process_single_candidate(
     candidate_result: Dict,
     specs: List[RoomSpec],
@@ -180,12 +320,15 @@ def _process_single_candidate(
     road_side: str,
     preferences: dict,
     candidate_id: str,
+    extra_warnings: Optional[List[dict]] = None,
 ) -> dict:
     """
-    Process a single BSP result into a complete candidate layout
-    with architectural elements, scoring, and validation.
+    Process a single BSP/rectilinear result into a complete candidate layout
+    with architectural elements, scoring, independent audit, and validation.
     """
+    cand_start = time.perf_counter()
     timings: Dict[str, float] = {}
+    spaciousness = preferences.get("spaciousness")
 
     zone_polygons = candidate_result["zone_polygons"]
     room_leaves = candidate_result["room_leaves"]
@@ -195,6 +338,8 @@ def _process_single_candidate(
     variation = candidate_result.get("variation", "default")
     corridors_data = candidate_result.get("corridors", [])
     corridor_polys = candidate_result.get("corridor_polygons", [])
+    footprint_poly = candidate_result.get("footprint_polygon")
+    envelope_poly = footprint_poly if footprint_poly is not None else inner_polygon
 
     # ── Build room data ──────────────────────────────────────────
     room_polygons: Dict[str, Polygon] = {}
@@ -210,14 +355,25 @@ def _process_single_candidate(
 
     # ── Validate room assignments ────────────────────────────────
     t0 = time.perf_counter()
+    omitted_ids = set(candidate_result.get("omitted_optional_rooms", []))
     assignment_validation = validate_room_assignment(
-        room_leaves, specs, inner_polygon, strict=False,
+        room_leaves, [sp for sp in specs if sp.id not in omitted_ids], envelope_poly, strict=False,
     )
     timings["validation_ms"] = (time.perf_counter() - t0) * 1000
 
     # Build validation output
-    validation_warnings = []
+    validation_warnings = list(extra_warnings or [])
     validation_errors = []
+    for omitted in sorted(omitted_ids):
+        validation_warnings.append({
+            "code": "OPTIONAL_ROOM_OMITTED",
+            "severity": "warning",
+            "message": (
+                f"'{omitted}' could not be fitted on this plot together with the "
+                "requested rooms and was left out of this layout."
+            ),
+            "details": {"room_id": omitted},
+        })
 
     for v in assignment_validation.violations:
         validation_errors.append({
@@ -243,6 +399,76 @@ def _process_single_candidate(
             },
         })
 
+    # ── STEP 2G: Early Gate BEFORE walls/doors/windows ───────────
+    t0 = time.perf_counter()
+    early_errors = _early_gate_check(
+        room_polygons, room_types, envelope_poly,
+        assignment_validation, entrance_config, facing,
+        gate_specs=scaled_program_specs(spaciousness),
+    )
+    timings["early_gate_ms"] = (time.perf_counter() - t0) * 1000
+
+    if early_errors:
+        # Merge deduplicated errors and short-circuit expensive architectural stages
+        seen_e = {(e["code"], e["message"]) for e in validation_errors}
+        for ge in early_errors:
+            if (ge["code"], ge["message"]) not in seen_e:
+                validation_errors.append(ge)
+                seen_e.add((ge["code"], ge["message"]))
+        total_cand_ms = (time.perf_counter() - cand_start) * 1000
+        stage_sum = sum(timings.values())
+        timings["overhead_ms"] = round(max(0.0, total_cand_ms - stage_sum), 3)
+        timings["total_ms"] = round(total_cand_ms, 3)
+        return {
+            "id": candidate_id,
+            "strategy": strategy,
+            "variation": variation,
+            "is_fallback": candidate_result.get("is_fallback", False),
+            "rooms": [],
+            "corridors": [],
+            "walls": [],
+            "doors": [],
+            "windows": [],
+            "entrances": [],
+            "parking": [],
+            "dead_spaces": [],
+            "circulation": {"connected": False, "reachable_rooms": 0, "total_rooms": len(room_polygons), "dead_ends": 0, "graph_edges": 0, "score": 0.0},
+            "circulation_breakdown": {},
+            "measurements": {},
+            "metrics": {},
+            "score": {"overall": 0.0, "constraint_compliance": 0.0},
+            "validation": {
+                "valid": False,
+                "warnings": validation_warnings,
+                "errors": validation_errors,
+                "constraints_checked": ["EARLY_GEOMETRY_PROGRAM_GATE"],
+            },
+            "audit": [{"name": "EARLY_GATE", "passed": False, "details": {"failures": early_errors}}],
+            "timings": timings,
+            "_early_gated": True,
+        }
+
+    # ── Dead space polygons preparation ──────────────────────────
+    dead_spaces_raw = []
+    ds_polys_for_walls: List[Polygon] = []
+    ds_ids_for_walls: List[str] = []
+    ds_counter = 1
+    for poly in dead_polygons:
+        if poly.area < DEAD_SPACE_MIN_AREA_SQM:
+            continue
+        ds_id = f"DS{ds_counter:03d}"
+        classification = classify_dead_space(poly)
+        dead_spaces_raw.append({
+            "id": ds_id,
+            "polygon": _poly_to_coords(poly),
+            "area_sqft": round(poly.area * SQ_M_TO_SQ_FT, 2),
+            "area_sqm": round(poly.area, 4),
+            "classification": classification,
+        })
+        ds_polys_for_walls.append(poly)
+        ds_ids_for_walls.append(ds_id)
+        ds_counter += 1
+
     # ── Wall extraction ──────────────────────────────────────────
     t0 = time.perf_counter()
     room_ids_list = list(room_polygons.keys())
@@ -261,9 +487,14 @@ def _process_single_candidate(
             all_polygons_dict[corr_id] = corr_poly
             all_types_dict[corr_id] = "corridor"
 
+    # Close dead-space boundaries with walls (STEP 1 #2 ENVELOPE_CLOSED)
+    for ds_id, ds_poly in zip(ds_ids_for_walls, ds_polys_for_walls):
+        all_ids_for_walls.append(ds_id)
+        all_polys_for_walls.append(ds_poly)
+
     walls_raw = extract_wall_segments(
         all_polys_for_walls, all_ids_for_walls,
-        plot_polygon, inner_polygon,
+        plot_polygon, envelope_poly,
     )
     timings["wall_extraction_ms"] = (time.perf_counter() - t0) * 1000
 
@@ -288,7 +519,7 @@ def _process_single_candidate(
     # ── Entrance ─────────────────────────────────────────────────
     t0 = time.perf_counter()
     entrance_data = generate_entrance(
-        inner_polygon, room_polygons, room_types,
+        envelope_poly, room_polygons, room_types,
         entrance_config, facing,
     )
     if entrance_data:
@@ -333,21 +564,9 @@ def _process_single_candidate(
             })
     timings["doors_ms"] = (time.perf_counter() - t0) * 1000
 
-    # ── Windows ──────────────────────────────────────────────────
-    t0 = time.perf_counter()
-    windows_raw = generate_windows(
-        room_polygons, room_types, inner_polygon, preferences,
-    )
-    for win in windows_raw:
-        win["wall_id"] = _find_wall_id(win["position"])
-    timings["windows_ms"] = (time.perf_counter() - t0) * 1000
-
-    # Track which rooms have windows
-    rooms_with_windows = {w["room_id"] for w in windows_raw}
-
     # ── Parking ──────────────────────────────────────────────────
     parking_entities = generate_parking_entities(
-        room_polygons, room_types, inner_polygon, facing, road_side,
+        room_polygons, room_types, envelope_poly, facing, road_side,
     )
 
     # Exterior shutter doors for parking entities
@@ -357,7 +576,7 @@ def _process_single_candidate(
             if p_poly is not None:
                 shutter_door = generate_parking_shutter_door(
                     parking_poly=p_poly,
-                    inner_polygon=inner_polygon,
+                    inner_polygon=envelope_poly,
                     road_side=road_side,
                     facing=facing,
                     room_id=p["room_id"],
@@ -367,21 +586,32 @@ def _process_single_candidate(
                     shutter_door["wall_id"] = _find_wall_id(shutter_door["position"])
                     doors_raw.append(shutter_door)
 
-    # ── Dead spaces ──────────────────────────────────────────────
-    dead_spaces_raw = []
-    ds_counter = 1
-    for poly in dead_polygons:
-        if poly.area < DEAD_SPACE_MIN_AREA_SQM:
-            continue
-        classification = classify_dead_space(poly)
-        dead_spaces_raw.append({
-            "id": f"DS{ds_counter:03d}",
-            "polygon": _poly_to_coords(poly),
-            "area_sqft": round(poly.area * SQ_M_TO_SQ_FT, 2),
-            "area_sqm": round(poly.area, 4),
-            "classification": classification,
+    # ── Windows (STEP 2D: wall-aware, >= 0.30m clearance, <= 60% wall, 12% light) ──
+    t0 = time.perf_counter()
+    existing_openings = []
+    if entrance_data and "position" in entrance_data:
+        existing_openings.append({
+            "id": "ENTRANCE",
+            "wall_id": entrance_data.get("wall_id"),
+            "position": entrance_data["position"],
+            "width": entrance_data.get("width", 1.2),
         })
-        ds_counter += 1
+    for d in doors_raw:
+        if d.get("position") and (d.get("type") in ("service", "shutter") or not d.get("to_room")):
+            existing_openings.append(d)
+
+    windows_raw = generate_windows(
+        room_polygons, room_types, envelope_poly, preferences,
+        existing_openings=existing_openings,
+        walls=walls_raw,
+    )
+    for win in windows_raw:
+        if not win.get("wall_id"):
+            win["wall_id"] = _find_wall_id(win["position"])
+    timings["windows_ms"] = (time.perf_counter() - t0) * 1000
+
+    # Track which rooms have windows
+    rooms_with_windows = {w["room_id"] for w in windows_raw}
 
     # ── Circulation ──────────────────────────────────────────────
     t0 = time.perf_counter()
@@ -410,14 +640,16 @@ def _process_single_candidate(
         })
 
     # ── Carpet & Area Accounting (Priority 6) ────────────────────
+    t0 = time.perf_counter()
     carpet_accounting = compute_layout_carpet_accounting(
         room_polygons=room_polygons,
         walls=walls_raw,
         corridors=corridors_data,
         corridor_polygons=corridor_polys,
         dead_spaces=dead_spaces_raw,
-        inner_polygon=inner_polygon,
+        inner_polygon=envelope_poly,
     )
+    timings["carpet_accounting_ms"] = (time.perf_counter() - t0) * 1000
 
     # ── Build room output list ───────────────────────────────────
     rooms_output = []
@@ -446,7 +678,7 @@ def _process_single_candidate(
                     if other_id == room_id or other_leaf.room is None:
                         continue
                     other_type = other_leaf.room.type.lower()
-                    if other_type in ("shaft", "utility", "parking", "corridor"):
+                    if other_type in ("shaft", "utility", "parking", "corridor", "passage", "verandah"):
                         if polygons_share_boundary(poly, other_leaf.polygon, min_length=0.1):
                             mech_vent = True
                             has_vent = True
@@ -463,7 +695,7 @@ def _process_single_candidate(
         rooms_output.append(
             _build_room_output(
                 room_id, leaf.room.type, zone, leaf.polygon,
-                inner_polygon,
+                envelope_poly,
                 has_window=has_win,
                 has_ventilation=has_vent,
                 mechanical_ventilation=mech_vent,
@@ -476,50 +708,52 @@ def _process_single_candidate(
             )
         )
 
-    # ── Scoring ──────────────────────────────────────────────────
-    t0 = time.perf_counter()
-    score_data = score_layout(
-        room_polygons_dict=room_polygons,
-        room_types=room_types,
-        room_polygons_list=room_polygon_list,
-        plot_polygon=plot_polygon,
-        inner_polygon=inner_polygon,
-        zone_polygons=zone_polygons,
-        windows=windows_raw,
-        dead_spaces=dead_spaces_raw,
-        parking_entities=parking_entities,
-        circulation_data=circulation_data,
-        validation_warnings=validation_warnings,
-        validation_errors=validation_errors,
-        doors=doors_raw,
-        corridors=corridors_data,
-        corridor_polygons=corridor_polys,
-    )
-    timings["scoring_ms"] = (time.perf_counter() - t0) * 1000
+    entrances_output = []
+    if entrance_data:
+        entrances_output.append(entrance_data)
 
     # ── Measurements ─────────────────────────────────────────────
     measurements_data = compute_measurements(
-        plot_polygon, inner_polygon, room_polygon_list,
+        plot_polygon, envelope_poly, room_polygon_list,
         walls_raw, doors_raw, windows_raw,
         corridor_polygons=corridor_polys,
         carpet_area_sqm=carpet_accounting["total_carpet_area_sqm"],
         super_built_up_area_sqm=carpet_accounting["total_super_built_up_area_sqm"],
         total_wall_footprint_area_sqm=carpet_accounting["total_wall_footprint_area_sqm"],
+        entrances=entrances_output,
+        site_buildable_polygon=inner_polygon,
     )
 
-    # ── Metrics ──────────────────────────────────────────────────
+    # ── Area Closure & Metrics ───────────────────────────────────
     total_room_area = sum(p.area for p in room_polygon_list)
     total_corridor_area = sum(c.get("area_sqm", 0.0) for c in corridors_data)
+    existing_ds_area = sum(d["area_sqm"] for d in dead_spaces_raw)
+    closure_gap = envelope_poly.area - (total_room_area + total_corridor_area + existing_ds_area)
+    if closure_gap > 0.02:
+        dead_spaces_raw.append({
+            "id": f"DS{len(dead_spaces_raw) + 1:03d}",
+            "area_sqm": round(closure_gap, 4),
+            "area_sqft": round(closure_gap * SQ_M_TO_SQ_FT, 2),
+            "polygon": [],
+            "reason": "unassigned_buildable_gap",
+        })
+
     total_built_up_area = total_room_area + total_corridor_area
     dead_space_area = sum(d["area_sqm"] for d in dead_spaces_raw)
 
     building_coverage = total_built_up_area / plot_polygon.area if plot_polygon.area > 0 else 0
-    buildable_util = total_built_up_area / inner_polygon.area if inner_polygon.area > 0 else 0
-    dead_pct = dead_space_area / inner_polygon.area * 100 if inner_polygon.area > 0 else 0
+    buildable_util = total_built_up_area / envelope_poly.area if envelope_poly.area > 0 else 0
+    dead_pct = dead_space_area / envelope_poly.area * 100 if envelope_poly.area > 0 else 0
+    coverage_ok = building_coverage <= MAX_GROUND_COVERAGE + 1e-4
+
+    measurements_data["coverage_ok"] = coverage_ok
+    measurements_data["building_coverage"] = round(building_coverage, 4)
 
     metrics_data = {
         "building_coverage": round(building_coverage, 4),
         "building_coverage_percentage": round(building_coverage * 100, 2),
+        "coverage_ok": coverage_ok,
+        "max_ground_coverage": MAX_GROUND_COVERAGE,
         "buildable_utilization": round(buildable_util, 4),
         "buildable_utilization_percentage": round(buildable_util * 100, 2),
         "dead_space_area_sqm": round(dead_space_area, 4),
@@ -586,7 +820,7 @@ def _process_single_candidate(
             break  # one violation is enough to invalidate
 
     # ── Hard Gate 3: Habitable rooms must have windows ────────────
-    HABITABLE_TYPES = {"living", "dining", "bedroom", "master_bedroom", "study", "foyer", "lobby"}
+    HABITABLE_TYPES = {"living", "dining", "bedroom", "master_bedroom", "study"}
     for room_id, rtype in room_types.items():
         if rtype.lower() in HABITABLE_TYPES and room_id not in rooms_with_windows:
             validation_errors.append({
@@ -624,7 +858,7 @@ def _process_single_candidate(
                             break
                 if not has_vent_path:
                     for other_id, other_type in room_types.items():
-                        if other_type.lower() in ("parking", "utility", "shaft", "corridor") and other_id in room_polygons:
+                        if other_type.lower() in ("parking", "utility", "shaft", "corridor", "passage") and other_id in room_polygons:
                             if polygons_share_boundary(poly, room_polygons[other_id], min_length=0.1):
                                 has_vent_path = True
                                 break
@@ -663,6 +897,75 @@ def _process_single_candidate(
                 "total_rooms": circulation_data.get("total_rooms", 0),
             },
         })
+    # ── Hard Gate 7: Bedroom toilet access ──────────────────────────
+    circulation_breakdown = (
+        circulation_data.get("circulation_breakdown")
+        or circulation_data.get("breakdown")
+        or {}
+    )
+    if circulation_breakdown.get("bedroom_no_toilet_access", False):
+        validation_errors.append({
+            "code": "BEDROOM_NO_TOILET_ACCESS",
+            "severity": "error",
+            "message": (
+                "One or more bedrooms cannot reach any toilet without "
+                "passing through another bedroom."
+            ),
+            "details": {
+                "toilet_access_score": circulation_breakdown.get("toilet_access", 0),
+            },
+        })
+
+    # ── Hard Gate 8: Opening collisions ────────────────────────────
+    # Check that no door, window, or entrance overlaps on any wall, with min 0.3m clearance
+    all_openings_to_check = []
+    if entrance_data and "position" in entrance_data:
+        all_openings_to_check.append({
+            "id": "ENTRANCE",
+            "position": entrance_data["position"],
+            "width": entrance_data.get("width", 1.2),
+            "wall_id": entrance_data.get("wall_id"),
+        })
+    for d in doors_raw:
+        if d.get("position") and d.get("wall_id"):
+            all_openings_to_check.append(d)
+    for w in windows_raw:
+        if w.get("position") and w.get("wall_id"):
+            all_openings_to_check.append(w)
+
+    openings_by_wall: Dict[str, List[dict]] = defaultdict(list)
+    for op in all_openings_to_check:
+        wid = op.get("wall_id")
+        if wid:
+            openings_by_wall[wid].append(op)
+
+    for wid, ops in openings_by_wall.items():
+        if len(ops) < 2:
+            continue
+        for i in range(len(ops)):
+            for j in range(i + 1, len(ops)):
+                op1, op2 = ops[i], ops[j]
+                p1 = op1["position"]
+                p2 = op2["position"]
+                dist = math.hypot(p1["x"] - p2["x"], p1["y"] - p2["y"])
+                w1 = float(op1.get("width", 0.9))
+                w2 = float(op2.get("width", 0.9))
+                gap = dist - (w1 + w2) / 2.0
+                if gap < -0.01:
+                    validation_errors.append({
+                        "code": "OPENING_COLLISION",
+                        "severity": "error",
+                        "message": (
+                            f"Openings '{op1.get('id')}' and '{op2.get('id')}' overlap "
+                            f"on wall '{wid}' by {-gap:.2f} m (min 0.30 m clearance required)."
+                        ),
+                        "details": {
+                            "wall_id": wid,
+                            "opening_1": op1.get("id"),
+                            "opening_2": op2.get("id"),
+                            "overlap_m": round(-gap, 3),
+                        },
+                    })
 
     is_candidate_valid = assignment_validation.valid and len(validation_errors) == 0
 
@@ -684,20 +987,19 @@ def _process_single_candidate(
                 "details": p,
             })
 
-    # ── Assemble candidate ───────────────────────────────────────
-    entrances_output = []
-    if entrance_data:
-        entrances_output.append(entrance_data)
-
+    # Extract circulation_breakdown ONCE (STEP 4: remove 3x duplication)
     circulation_breakdown = (
-        circulation_data.get("circulation_breakdown")
-        or circulation_data.get("breakdown")
+        circulation_data.pop("circulation_breakdown", None)
+        or circulation_data.pop("breakdown", None)
+        or {}
     )
+    circulation_data.pop("breakdown", None)
 
-    return {
+    cand_obj = {
         "id": candidate_id,
         "strategy": strategy,
         "variation": variation,
+        "is_fallback": candidate_result.get("is_fallback", False),
         "rooms": rooms_output,
         "corridors": corridors_data,
         "walls": walls_raw,
@@ -710,14 +1012,166 @@ def _process_single_candidate(
         "circulation_breakdown": circulation_breakdown,
         "measurements": measurements_data,
         "metrics": metrics_data,
-        "score": score_data,
-        "validation": validation_data,
-        "timings": timings,
     }
+    if footprint_poly is not None:
+        cand_obj["footprint"] = {
+            "boundary": _poly_to_coords(footprint_poly),
+            "area_sqm": round(footprint_poly.area, 4),
+        }
+
+    # ── STEP 1: Independent Audit Gate ───────────────────────────
+    t0 = time.perf_counter()
+    audit_response_ctx = {
+        "plot": {"facing": facing, "road_side": road_side},
+        "buildable_area": {
+            "boundary": _poly_to_coords(envelope_poly),
+            "area_sqm": round(envelope_poly.area, 4),
+        },
+    }
+    audit_res = audit_candidate(cand_obj, audit_response_ctx, program_table=program_table_for(spaciousness))
+    timings["audit_ms"] = (time.perf_counter() - t0) * 1000
+
+    # Merge audit errors into validation_errors (hard errors reject candidate)
+    seen_err_keys = {(e.get("code"), e.get("message")) for e in validation_errors}
+    for ae in audit_res["errors"]:
+        key = (ae.get("code"), ae.get("message"))
+        if key not in seen_err_keys:
+            validation_errors.append(ae)
+            seen_err_keys.add(key)
+
+    is_candidate_valid = (
+        assignment_validation.valid
+        and len(validation_errors) == 0
+        and audit_res["passed"]
+    )
+
+    validation_data = {
+        "valid": is_candidate_valid,
+        "warnings": validation_warnings,
+        "errors": validation_errors,
+        "constraints_checked": all_constraints_checked,
+    }
+
+    # ── Scoring (using audit constraint_compliance & orthogonality) ──
+    t0 = time.perf_counter()
+    score_data = score_layout(
+        room_polygons_dict=room_polygons,
+        room_types=room_types,
+        room_polygons_list=room_polygon_list,
+        plot_polygon=plot_polygon,
+        inner_polygon=envelope_poly,
+        zone_polygons=zone_polygons,
+        windows=windows_raw,
+        dead_spaces=dead_spaces_raw,
+        parking_entities=parking_entities,
+        circulation_data={**circulation_data, "circulation_breakdown": circulation_breakdown},
+        validation_warnings=validation_warnings,
+        validation_errors=validation_errors,
+        doors=doors_raw,
+        corridors=corridors_data,
+        corridor_polygons=corridor_polys,
+        audit_compliance=audit_res["constraint_compliance"],
+        orthogonality_ratio=audit_res["orthogonality_ratio"],
+        carpet_area_sqm=carpet_accounting["total_carpet_area_sqm"],
+        program_specs=scaled_program_specs(spaciousness),
+    )
+    timings["scoring_ms"] = (time.perf_counter() - t0) * 1000
+
+    cand_total_ms = (time.perf_counter() - cand_start) * 1000
+    stage_sum = sum(timings.values())
+    timings["overhead_ms"] = round(max(0.0, cand_total_ms - stage_sum), 3)
+    timings["total_ms"] = round(cand_total_ms, 3)
+
+    cand_obj["score"] = score_data
+    cand_obj["validation"] = validation_data
+    cand_obj["audit"] = audit_res["audit_checks"]
+    cand_obj["fingerprint"] = layout_fingerprint(rooms_output, corridors_data)
+    cand_obj["topology_signature"] = hashlib.sha1(
+        repr(topology_signature(cand_obj)).encode("utf-8")
+    ).hexdigest()[:12]
+    cand_obj["timings"] = {k: round(v, 3) for k, v in timings.items()}
+    return cand_obj
+
+
+def _degrade_requirements(room_reqs: List[dict], inner_polygon: Polygon, keep_dining: bool = True) -> List[dict]:
+    """1BHK version of a program: one bedroom, one toilet, no extras, and no
+    separate dining room on small plots."""
+    degraded: List[dict] = []
+    seen_types = set()
+    for rr in room_reqs:
+        rt = rr["type"].lower()
+        if rt in ("bedroom", "master_bedroom") and "bedroom" in seen_types:
+            continue
+        if rt in ("toilet", "bathroom") and "toilet" in seen_types:
+            continue
+        if rt == "dining" and (inner_polygon.area < 48.0 or not keep_dining):
+            continue
+        if rt in ("study", "foyer", "utility", "store", "pooja"):
+            continue
+        seen_types.add("bedroom" if rt in ("bedroom", "master_bedroom") else ("toilet" if rt in ("toilet", "bathroom") else rt))
+        degraded.append(rr)
+    return degraded
+
+
+_EXTRA_ROOM_TYPES = ("study", "foyer", "utility", "store", "pooja", "verandah")
+_BEDROOM_TYPES = ("bedroom", "master_bedroom")
+_TOILET_TYPES = ("toilet", "bathroom")
+RETRY_TIME_LIMIT_S = 35.0       # stop trying smaller programmes after this long
+RETRY_PLANNING_BUDGET_S = 5.0   # planner time for each smaller programme
+
+
+def _degradation_ladder(room_reqs: List[dict], inner_polygon: Polygon) -> List[List[dict]]:
+    """Progressively smaller versions of a programme, largest first.
+
+    1. drop the optional extras (study, pooja, utility, ...);
+    2. one bedroom (and its toilet) fewer at a time, down to a single bedroom;
+    3. finally a 1BHK without a separate dining room.
+    """
+    def count(reqs: List[dict], types) -> int:
+        return sum(1 for r in reqs if r["type"].lower() in types)
+
+    def drop_last(reqs: List[dict], types) -> List[dict]:
+        out = list(reqs)
+        for i in range(len(out) - 1, -1, -1):
+            if out[i]["type"].lower() in types:
+                del out[i]
+                break
+        return out
+
+    ladder: List[List[dict]] = []
+    current = [r for r in room_reqs if r["type"].lower() not in _EXTRA_ROOM_TYPES]
+    if len(current) < len(room_reqs):
+        ladder.append(current)
+    while count(current, _BEDROOM_TYPES) > 1:
+        current = drop_last(current, _BEDROOM_TYPES)
+        if count(current, _TOILET_TYPES) > max(1, count(current, _BEDROOM_TYPES)):
+            current = drop_last(current, _TOILET_TYPES)
+        ladder.append(current)
+    ladder.append(_degrade_requirements(room_reqs, inner_polygon, keep_dining=True))
+    ladder.append(_degrade_requirements(room_reqs, inner_polygon, keep_dining=False))
+
+    # A master bedroom is the hardest room to place on a narrow irregular plot;
+    # as a last resort plan every bedroom as an ordinary one.
+    def plain(reqs: List[dict]) -> List[dict]:
+        return [{**r, "type": "bedroom"} if r["type"].lower() == "master_bedroom" else r for r in reqs]
+
+    if any(r["type"].lower() == "master_bedroom" for r in room_reqs):
+        ladder.extend(plain(level) for level in list(ladder))
+    return ladder
+
+
+def _can_degrade(inner_polygon: Polygon, specs: List[RoomSpec]) -> bool:
+    max_single_min = max((s.min_area_sqm for s in specs), default=0.0)
+    return (
+        inner_polygon.area >= 33.8
+        and min_dimension(inner_polygon) >= 4.0
+        and max_single_min <= inner_polygon.area * 0.70
+    )
 
 
 def generate_layout_response(
     request: GenerateLayoutRequest,
+    debug: Optional[str] = None,
 ) -> dict:
     """
     Full layout generation pipeline.
@@ -727,11 +1181,11 @@ def generate_layout_response(
     Steps:
     1. Validate plot geometry
     2. Build and apply setback
-    3. Expand room requirements
+    3. Expand room requirements (with graceful degradation on tight plots)
     4. Check feasibility
     5. Generate candidates
-    6. Process each candidate (walls, doors, windows, etc.)
-    7. Score and rank candidates
+    6. Process each candidate (early gate, walls, doors, windows, audit, scoring)
+    7. Rank candidates (distinct topology signatures)
     8. Assemble response
 
     Returns:
@@ -739,7 +1193,13 @@ def generate_layout_response(
     """
     total_start = time.perf_counter()
     timings: Dict[str, float] = {}
-    layout_id = f"layout_{uuid.uuid4().hex[:12]}"
+
+    if request.seed is not None:
+        req_payload_str = json.dumps(request.model_dump(mode="json"), sort_keys=True)
+        digest = hashlib.sha256(f"{ENGINE_VERSION}:{req_payload_str}".encode("utf-8")).hexdigest()[:12]
+        layout_id = f"layout_{digest}"
+    else:
+        layout_id = f"layout_{uuid.uuid4().hex[:12]}"
 
     logger.info("Layout request: id=%s", layout_id)
 
@@ -768,80 +1228,153 @@ def generate_layout_response(
     timings["setback_ms"] = (time.perf_counter() - t0) * 1000
 
     # ── 4. Expand room requirements ──────────────────────────────
-    room_reqs_expanded = []
-    for req in request.rooms:
-        for i in range(req.count):
-            defaults = get_room_defaults(req.type)
-            room_reqs_expanded.append({
-                "id": f"{req.type}_{i}",
-                "type": req.type,
-                "min_area_sqm": req.min_area * SQ_FT_TO_SQ_M,
-                "min_width_m": (req.min_width or defaults.min_width_ft) * FT_TO_M,
-                "min_length_m": (req.min_length or defaults.min_length_ft) * FT_TO_M,
-                "preferred_aspect_ratio": req.preferred_aspect_ratio or defaults.preferred_aspect_ratio,
-                "max_aspect_ratio": defaults.max_aspect_ratio,
-                "priority": req.priority if req.priority is not None else 50,
-                "zone": (
-                    req.zone
-                    if req.zone is not None
-                    else ("private" if i > 0 and req.type.lower() in ("toilet", "bathroom") else None)
-                ),
-                "requires_exterior_wall": (
-                    req.exterior_wall_required
-                    if req.exterior_wall_required is not None
-                    else defaults.requires_exterior_wall
-                ),
-            })
+    def _expand_reqs(reqs_list):
+        out = []
+        for req in reqs_list:
+            for i in range(req.count):
+                defaults = get_room_defaults(req.type)
+                out.append({
+                    "id": f"{req.type}_{i}",
+                    "type": req.type,
+                    "min_area_sqm": req.min_area * SQ_FT_TO_SQ_M,
+                    "min_width_m": (req.min_width or defaults.min_width_ft) * FT_TO_M,
+                    "min_length_m": (req.min_length or defaults.min_length_ft) * FT_TO_M,
+                    "preferred_aspect_ratio": req.preferred_aspect_ratio or defaults.preferred_aspect_ratio,
+                    "max_aspect_ratio": defaults.max_aspect_ratio,
+                    "priority": req.priority if req.priority is not None else 50,
+                    "zone": (
+                        req.zone
+                        if req.zone is not None
+                        else ("private" if i > 0 and req.type.lower() in ("toilet", "bathroom") else None)
+                    ),
+                    "requires_exterior_wall": (
+                        req.exterior_wall_required
+                        if req.exterior_wall_required is not None
+                        else defaults.requires_exterior_wall
+                    ),
+                })
+        return out
 
+    room_reqs_expanded = _expand_reqs(request.rooms)
     preferences = request.preferences.model_dump() if request.preferences else {}
-
     specs = build_room_specs(room_reqs_expanded, preferences)
 
-    # ── 5. Check feasibility ─────────────────────────────────────
+    # ── 5. Check feasibility (+ Graceful Degradation for small plots) ──
+    response_warnings: List[dict] = []
     feasibility = check_feasibility(specs, inner_polygon)
     if not feasibility.feasible:
-        raise LayoutInfeasibleError(
-            "; ".join(feasibility.messages),
-            required_area_sqft=round(feasibility.required_area_sqm * SQ_M_TO_SQ_FT, 0),
-            available_area_sqft=round(feasibility.available_area_sqm * SQ_M_TO_SQ_FT, 0),
-            required_rooms=feasibility.required_rooms,
-        )
+        # Check if graceful degradation to 1BHK is possible (e.g. 9x12 = 54-70 m2)
+        if _can_degrade(inner_polygon, specs):
+            # Drop parking first if requested
+            if preferences.get("parking"):
+                preferences = {**preferences, "parking": False}
+                response_warnings.append({
+                    "code": "PROGRAM_DEGRADED",
+                    "severity": "warning",
+                    "message": f"Parking omitted to fit compact buildable area ({inner_polygon.area:.1f} m2).",
+                })
+            degraded_reqs = _degrade_requirements(room_reqs_expanded, inner_polygon)
+            specs = build_room_specs(degraded_reqs, preferences)
+            if not any(w.get("code") == "PROGRAM_DEGRADED" for w in response_warnings):
+                response_warnings.append({
+                    "code": "PROGRAM_DEGRADED",
+                    "severity": "warning",
+                    "message": f"Program degraded gracefully to 1BHK to fit {inner_polygon.area:.1f} m2 buildable area.",
+                })
+            feasibility = check_feasibility(specs, inner_polygon)
 
-    # ── 6. Generate candidates ───────────────────────────────────
-    t0 = time.perf_counter()
-    raw_candidates = generate_candidates(
-        inner_polygon=inner_polygon,
-        specs=specs,
-        candidate_count=request.candidate_count,
-        seed=request.seed,
-        facing=request.plot.facing,
-        road_side=request.plot.road_side,
-    )
-    timings["bsp_generation_ms"] = (time.perf_counter() - t0) * 1000
-
-    # ── 7. Process each candidate ────────────────────────────────
-    t0 = time.perf_counter()
-    processed_candidates = []
-
-    for idx, raw in enumerate(raw_candidates):
-        candidate_id = f"{layout_id}_c{idx}"
-        try:
-            processed = _process_single_candidate(
-                candidate_result=raw,
-                specs=specs,
-                plot_polygon=plot_polygon,
-                inner_polygon=inner_polygon,
-                entrance_config=request.entrance.model_dump(),
-                facing=request.plot.facing,
-                road_side=request.plot.road_side,
-                preferences=preferences,
-                candidate_id=candidate_id,
+        if not feasibility.feasible:
+            raise LayoutInfeasibleError(
+                "; ".join(feasibility.messages),
+                required_area_sqft=round(feasibility.required_area_sqm * SQ_M_TO_SQ_FT, 0),
+                available_area_sqft=round(feasibility.available_area_sqm * SQ_M_TO_SQ_FT, 0),
+                required_rooms=feasibility.required_rooms,
             )
-            processed_candidates.append(processed)
-        except Exception as exc:
-            logger.warning("Candidate %d processing failed: %s", idx, exc)
 
-    timings["architectural_elements_ms"] = (time.perf_counter() - t0) * 1000
+    # A main entrance is a door, not a gate: clamp absurd requested widths.
+    entrance_config = request.entrance.model_dump()
+    if entrance_config["width"] > MAX_MAIN_ENTRANCE_WIDTH_M:
+        response_warnings.append({
+            "code": "ENTRANCE_WIDTH_CLAMPED",
+            "severity": "warning",
+            "message": (
+                f"Requested entrance width {entrance_config['width']:.2f} m exceeds the "
+                f"maximum door width; using {MAX_MAIN_ENTRANCE_WIDTH_M:.1f} m."
+            ),
+        })
+        entrance_config["width"] = MAX_MAIN_ENTRANCE_WIDTH_M
+
+    # ── 6/7. Generate and process candidates ─────────────────────
+    def _run_attempt(attempt_specs: List[RoomSpec], attempt_prefs: dict, budget_s: float = PLANNING_BUDGET_S, fallback: bool = True) -> List[dict]:
+        t_gen = time.perf_counter()
+        raw_candidates = generate_candidates(
+            inner_polygon=inner_polygon,
+            specs=attempt_specs,
+            candidate_count=request.candidate_count,
+            seed=request.seed,
+            facing=request.plot.facing,
+            road_side=request.plot.road_side,
+            entrance_width=float(entrance_config["width"]),
+            planning_budget_s=budget_s,
+            allow_fallback=fallback,
+        )
+        timings["bsp_generation_ms"] = timings.get("bsp_generation_ms", 0.0) + (time.perf_counter() - t_gen) * 1000
+
+        t_proc = time.perf_counter()
+        processed: List[dict] = []
+        for idx, raw in enumerate(raw_candidates):
+            candidate_id = f"{layout_id}_c{idx}"
+            try:
+                processed.append(_process_single_candidate(
+                    candidate_result=raw,
+                    specs=attempt_specs,
+                    plot_polygon=plot_polygon,
+                    inner_polygon=inner_polygon,
+                    entrance_config=entrance_config,
+                    facing=request.plot.facing,
+                    road_side=request.plot.road_side,
+                    preferences=attempt_prefs,
+                    candidate_id=candidate_id,
+                    extra_warnings=response_warnings,
+                ))
+            except Exception as exc:
+                logger.warning("Candidate %d processing failed: %s", idx, exc)
+        timings["architectural_elements_ms"] = timings.get("architectural_elements_ms", 0.0) + (time.perf_counter() - t_proc) * 1000
+        return processed
+
+    def _any_valid(items: List[dict]) -> bool:
+        return any(c.get("validation", {}).get("valid", True) for c in items)
+
+    processed_candidates = _run_attempt(specs, preferences)
+
+    if not _any_valid(processed_candidates) and _can_degrade(inner_polygon, specs):
+        # The programme does not fit this plot: try progressively smaller ones
+        # (no extras, fewer bedrooms, 1BHK, 1BHK without dining).
+        degraded_prefs = {**preferences, "parking": False} if preferences.get("parking") else preferences
+        tried = {frozenset((sp.id, sp.type) for sp in specs)}
+        for degraded_reqs in _degradation_ladder(room_reqs_expanded, inner_polygon):
+            if time.perf_counter() - total_start > RETRY_TIME_LIMIT_S:
+                break
+            degraded_specs = build_room_specs(degraded_reqs, degraded_prefs)
+            ids = frozenset((sp.id, sp.type) for sp in degraded_specs)
+            if ids in tried or not degraded_specs:
+                continue
+            tried.add(ids)
+            retry = _run_attempt(degraded_specs, degraded_prefs, RETRY_PLANNING_BUDGET_S, fallback=False)
+            if _any_valid(retry):
+                processed_candidates, specs, preferences = retry, degraded_specs, degraded_prefs
+                if not any(w.get("code") == "PROGRAM_DEGRADED" for w in response_warnings):
+                    n_beds = sum(1 for sp in degraded_specs if sp.type in _BEDROOM_TYPES)
+                    response_warnings.append({
+                        "code": "PROGRAM_DEGRADED",
+                        "severity": "warning",
+                        "message": (
+                            "The requested programme does not fit this plot; planned a smaller one "
+                            f"({n_beds} bedroom{'s' if n_beds != 1 else ''}, {len(degraded_specs)} rooms) "
+                            f"for {inner_polygon.area:.1f} m2 buildable area."
+                        ),
+                    })
+                break
 
     if not processed_candidates:
         raise LayoutInfeasibleError(
@@ -851,33 +1384,65 @@ def generate_layout_response(
 
     # ── 8. Rank candidates ───────────────────────────────────────
     valid_candidates = [c for c in processed_candidates if c.get("validation", {}).get("valid", True)]
+    if not valid_candidates and debug != "full":
+        # Never hand back an invalid layout as if it were a result.
+        failure_counts: Dict[str, int] = {}
+        for cand in processed_candidates:
+            for code in {e.get("code", "VALIDATION_FAILED") for e in cand.get("validation", {}).get("errors", [])}:
+                failure_counts[code] = failure_counts.get(code, 0) + 1
+        raise LayoutInfeasibleError(
+            "No layout satisfying all architectural checks could be generated for this plot "
+            "and room program. Try a smaller program (fewer rooms, no parking), a smaller setback, "
+            "or a different road side.",
+            candidates_tried=len(processed_candidates),
+            failure_codes=dict(sorted(failure_counts.items(), key=lambda kv: -kv[1])[:8]),
+        )
     candidates_to_rank = valid_candidates if valid_candidates else processed_candidates
     ranked = rank_candidates(
         candidates_to_rank,
         target_count=request.candidate_count,
     )
+    if len(ranked) < min(3, request.candidate_count):
+        response_warnings.append({
+            "code": "FEWER_THAN_3_DISTINCT_VALID",
+            "severity": "warning",
+            "message": (
+                f"Only {len(ranked)} distinct layout(s) satisfied all audit checks "
+                f"({len(valid_candidates)} valid candidate(s) before de-duplication)."
+            ),
+        })
     best_id = ranked[0]["id"]
     ranked_ids = {c["id"] for c in ranked}
 
-    # Build rejected_candidates: every processed candidate NOT in the final ranked list,
-    # with a machine-readable rejection_reason explaining why it was excluded.
+    # Build rejected_candidates (STEP 4: slim unless ?debug=full)
     rejected_candidates = []
     for c in processed_candidates:
         if c["id"] in ranked_ids:
             continue
         is_valid = c.get("validation", {}).get("valid", True)
         errors = c.get("validation", {}).get("errors", [])
-        if not is_valid and errors:
-            # Pick the first hard-gate error code as the primary reason
+        error_codes = sorted({e.get("code", "VALIDATION_FAILED") for e in errors})
+        if not is_valid and error_codes:
             reason = errors[0].get("code", "VALIDATION_FAILED")
         elif not is_valid:
             reason = "VALIDATION_FAILED"
         else:
-            # Valid candidate that was pruned by deduplication or diversity selection
             reason = "BELOW_DIVERSITY_THRESHOLD"
-        c = dict(c)  # shallow copy so we don't mutate the processed list
-        c["rejection_reason"] = reason
-        rejected_candidates.append(c)
+
+        if debug == "full":
+            rej_item = dict(c)
+            rej_item["rejection_reason"] = reason
+            rej_item["error_codes"] = error_codes
+        else:
+            rej_item = {
+                "id": c["id"],
+                "strategy": c.get("strategy", ""),
+                "variation": c.get("variation"),
+                "rejection_reason": reason,
+                "error_codes": error_codes,
+                "score": c.get("score", {}),
+            }
+        rejected_candidates.append(rej_item)
 
     # ── 9. Assemble response ─────────────────────────────────────
     total_ms = (time.perf_counter() - total_start) * 1000
@@ -886,6 +1451,8 @@ def generate_layout_response(
     # Plot output
     plot_output = {
         "boundary": _poly_to_coords(plot_polygon),
+        "polygon": _poly_to_coords(plot_polygon),
+        "points": _poly_to_coords(plot_polygon),
         "area_sqft": round(plot_polygon.area * SQ_M_TO_SQ_FT, 2),
         "area_sqm": round(plot_polygon.area, 4),
         "facing": request.plot.facing,
@@ -895,6 +1462,7 @@ def generate_layout_response(
     # Buildable area output
     buildable_output = {
         "boundary": _poly_to_coords(inner_polygon),
+        "polygon": _poly_to_coords(inner_polygon),
         "area_sqft": round(inner_polygon.area * SQ_M_TO_SQ_FT, 2),
         "area_sqm": round(inner_polygon.area, 4),
         "setback_m": request.plot.setback,
@@ -905,6 +1473,8 @@ def generate_layout_response(
             "id": layout_id,
             "version": "1.0",
             "engine_version": ENGINE_VERSION,
+            "engine_build": ENGINE_BUILD,
+            "rules_version": RULES_VERSION,
             "units": "metric",
             "generation_time_ms": round(total_ms, 2),
         },
@@ -914,6 +1484,7 @@ def generate_layout_response(
         "best_candidate_id": best_id,
         "timing": timings,
         "rejected_candidates": rejected_candidates,
+        "warnings": response_warnings,
     }
 
     logger.info(

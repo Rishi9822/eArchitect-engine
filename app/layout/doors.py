@@ -21,6 +21,7 @@ from typing import List, Dict, Optional, Tuple, Set
 from shapely.geometry import Polygon, LineString
 
 from ..config import (
+    DOOR_PARTNERS,
     DEFAULT_DOOR_WIDTH_M,
     TOILET_DOOR_WIDTH_M,
     MAX_STAIR_OPENING_M,
@@ -146,6 +147,20 @@ def classify_door_edge(
         if other not in PARKING_DOOR_NEIGHBOURS:
             return float("inf")
 
+    # A prayer room or a utility is not reached through a bedroom or a toilet.
+    for room, other in ((t_a, t_b), (t_b, t_a)):
+        if room in DOOR_PARTNERS and other in ("bedroom", "master_bedroom", "toilet", "bathroom"):
+            return float("inf")
+
+    # One does not walk through the kitchen into a study: only when there is no other way.
+    if _matches({("study", "kitchen")}, t_a, t_b):
+        return 50.0
+    # A prayer room opens from the living side of the house rather than from the kitchen.
+    if _matches({("pooja", "living"), ("pooja", "dining"), ("pooja", "passage"), ("pooja", "corridor"), ("pooja", "foyer")}, t_a, t_b):
+        return 2.0
+    if _matches({("pooja", "kitchen")}, t_a, t_b):
+        return 8.0
+
     # Both rooms private (and neither is corridor/toilet/bathroom) -> FORBIDDEN (e.g. bedroom <-> bedroom)
     zone_a = ZONE_MAP.get(t_a, "")
     zone_b = ZONE_MAP.get(t_b, "")
@@ -186,6 +201,36 @@ def classify_door_edge(
         return 8.0
 
     return 4.0
+
+
+def _own_toilets(candidate_edges: List[dict]) -> Dict[str, str]:
+    """toilet id -> bedroom id: which toilet belongs to which bedroom.
+
+    Master bedrooms choose first.  A toilet nobody else can reach is taken before one that
+    could also serve the whole house, and one toilet with a door to the passage or the
+    living room always stays common.
+    """
+    beds: Dict[str, Set[str]] = defaultdict(set)
+    masters: Set[str] = set()
+    common: Set[str] = set()
+    for edge in candidate_edges:
+        for bath, other in (("a", "b"), ("b", "a")):
+            if edge[f"type_{bath}"].lower() not in ("toilet", "bathroom"):
+                continue
+            kind = _canonical_type(edge[f"type_{other}"])
+            if kind in ("bedroom", "master_bedroom"):
+                beds[edge[f"id_{other}"]].add(edge[f"id_{bath}"])
+                if kind == "master_bedroom":
+                    masters.add(edge[f"id_{other}"])
+            elif kind in ("living", "foyer", "corridor"):
+                common.add(edge[f"id_{bath}"])
+    own: Dict[str, str] = {}
+    for bed in sorted(beds, key=lambda b: (b not in masters, len(beds[b]), b)):
+        for toilet in sorted(beds[bed] - set(own), key=lambda t: (t in common, t)):
+            if toilet not in common or common - set(own) - {toilet}:
+                own[toilet] = bed
+                break
+    return own
 
 
 class DoorList(list):
@@ -323,6 +368,13 @@ def generate_doors(
         elif tb == "master_bedroom" and ta in ("toilet", "bathroom"):
             master_toilets[edge["id_b"]].add(edge["id_a"])
 
+    own_toilet = _own_toilets(candidate_edges)
+    # toilets that can open onto the passage: there the bedrooms reach them without crossing the living room
+    by_passage: Set[str] = {
+        edge[f"id_{bath}"] for edge in candidate_edges for bath, other in (("a", "b"), ("b", "a"))
+        if edge[f"type_{bath}"].lower() in ("toilet", "bathroom") and _canonical_type(edge[f"type_{other}"]) == "corridor"
+    }
+
     while len(visited) < len(room_ids):
         best_edge = None
         best_key = (float("inf"), 0.0)  # (cost, -length)
@@ -359,6 +411,8 @@ def generate_doors(
                         for mid, tset in master_toilets.items()
                     ):
                         continue    # a toilet beside a master bedroom that has none yet is the master's first
+                    if own_toilet.get(toi_id, bed_id) != bed_id:
+                        continue
 
                 # Common toilet prioritization: at least one toilet must be reachable from
                 # living/foyer/corridor/passage without crossing a bedroom or opening onto kitchen/dining/verandah
@@ -372,6 +426,10 @@ def generate_doors(
                 if is_public_toilet and not public_toilet_connected:
                     # Strictly prefer connecting common toilet directly to public/corridor/passage
                     cost = min(cost, 0.25)
+                if is_public_toilet and "corridor" not in (_canonical_type(ta), _canonical_type(tb)) and by_passage & {edge["id_a"], edge["id_b"]}:
+                    cost = 30.0
+                if is_public_toilet and own_toilet.get(edge["id_a"], own_toilet.get(edge["id_b"])):
+                    cost = 40.0     # a bedroom's own toilet, unless there is no other way in
 
                 key = (round(cost, 6), -round(edge["length"], 3))   # rounded: rotating the plot must not change ties
                 if key < best_key:

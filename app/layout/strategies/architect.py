@@ -37,6 +37,7 @@ from ...config import (
     PARKING_FIXED_LENGTH_M,
     PARKING_FIXED_WIDTH_M,
     ROOM_PROGRAM_SPECS,
+    VARIANT_PROGRAM_SPECS,
 )
 from ...geometry.normalization import ensure_valid
 from ..adjacency_rules import evaluate_adjacency
@@ -225,10 +226,10 @@ def _passage_spec() -> RoomSpec:
 
 def _area_bounds(spec: RoomSpec, comfort: float) -> Tuple[float, float, float]:
     """(lo, pref, hi) in m2 for ``spec`` within the programme limits."""
-    program = ROOM_PROGRAM_SPECS.get(spec.type)
+    program = VARIANT_PROGRAM_SPECS.get(spec.variant) or ROOM_PROGRAM_SPECS.get(spec.type)
     finite_max = math.isfinite(spec.max_area_sqm)
     if program:
-        factor = getattr(spec, "size_factor", 1.0)
+        factor = 1.0 if spec.variant else getattr(spec, "size_factor", 1.0)
         lo = max(spec.min_area_sqm, program["min"])
         ceiling = program["max"] * factor
         hi = min(spec.max_area_sqm, ceiling) if finite_max else ceiling

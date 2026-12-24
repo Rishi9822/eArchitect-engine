@@ -12,7 +12,7 @@ Environment variables (all optional):
     ENGINE_LOG_LEVEL        — logging level (default: INFO)
     ENGINE_VERSION          — semver string (default: 2.1.0)
     ENGINE_BUILD            — build identifier (default: git sha + UTC time)
-    ENGINE_REQUEST_TIMEOUT_S — wall-clock limit per generate request (default: 60)
+    ENGINE_REQUEST_TIMEOUT_S — wall-clock limit per generate request (default: 90)
     ENGINE_MAX_CONCURRENT   — layouts computed at once (default: 4)
     ENGINE_HOST / ENGINE_PORT / ENGINE_RELOAD — only for `python -m app.main`
 """
@@ -90,7 +90,7 @@ def _env_number(name: str, default: float, minimum: float) -> float:
         return default
 
 
-REQUEST_TIMEOUT_S: float = _env_number("ENGINE_REQUEST_TIMEOUT_S", 60.0, 1.0)
+REQUEST_TIMEOUT_S: float = _env_number("ENGINE_REQUEST_TIMEOUT_S", 90.0, 1.0)
 MAX_CONCURRENT_LAYOUTS: int = int(_env_number("ENGINE_MAX_CONCURRENT", 4, 1))
 
 # ─────────────────────────────────────────────
@@ -193,19 +193,19 @@ ROOM_PROGRAM_SPECS: Dict[str, Dict[str, float]] = {
     "kitchen": {"min": 7.0, "preferred_min": 9.0, "preferred_max": 11.0, "max": 12.0, "min_width": 2.0, "max_aspect": 3.0},
     "master_bedroom": {"min": 12.0, "preferred_min": 14.0, "preferred_max": 16.0, "max": 18.0, "min_width": 2.8, "max_aspect": 2.5},
     "bedroom": {"min": 10.0, "preferred_min": 11.0, "preferred_max": 13.0, "max": 15.0, "min_width": 2.4, "max_aspect": 2.5},
-    "attached_toilet": {"min": 3.5, "preferred_min": 4.0, "preferred_max": 4.0, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
-    "common_toilet": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 3.2, "max": 4.0, "min_width": 1.2, "max_aspect": 3.5},
-    "toilet": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 4.0, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
-    "bathroom": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 4.0, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
+    "attached_toilet": {"min": 3.5, "preferred_min": 4.0, "preferred_max": 4.0, "max": 6.0, "min_width": 1.2, "max_aspect": 3.5},
+    "common_toilet": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 3.2, "max": 6.0, "min_width": 1.2, "max_aspect": 3.5},
+    "toilet": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 4.0, "max": 6.0, "min_width": 1.2, "max_aspect": 3.5},
+    "bathroom": {"min": 2.8, "preferred_min": 3.2, "preferred_max": 4.0, "max": 6.0, "min_width": 1.2, "max_aspect": 3.5},
     "passage": {"min": 1.2, "preferred_min": 2.0, "preferred_max": 8.0, "max": 25.0, "min_width": 1.0, "max_aspect": 15.0},
     "corridor": {"min": 1.2, "preferred_min": 2.0, "preferred_max": 8.0, "max": 25.0, "min_width": 1.0, "max_aspect": 15.0},
-    "parking": {"min": 15.0, "preferred_min": 16.5, "preferred_max": 16.5, "max": 20.0, "min_width": 2.5, "max_aspect": 3.0},
+    "parking": {"min": 15.0, "preferred_min": 16.5, "preferred_max": 16.5, "max": 32.0, "min_width": 2.5, "max_aspect": 3.0},
     "foyer": {"min": 3.0, "preferred_min": 3.5, "preferred_max": 5.0, "max": 8.0, "min_width": 1.4, "max_aspect": 3.0},
     "utility": {"min": 3.0, "preferred_min": 3.5, "preferred_max": 5.0, "max": 8.0, "min_width": 1.2, "max_aspect": 3.5},
     "store": {"min": 1.5, "preferred_min": 3.0, "preferred_max": 5.0, "max": 8.0, "min_width": 0.9, "max_aspect": 3.5},
     "pooja": {"min": 2.0, "preferred_min": 2.5, "preferred_max": 3.0, "max": 5.0, "min_width": 1.1, "max_aspect": 2.5},
     "verandah": {"min": 1.5, "preferred_min": 3.0, "preferred_max": 15.0, "max": 25.0, "min_width": 1.0, "max_aspect": 8.0},
-    "study": {"min": 8.0, "preferred_min": 9.0, "preferred_max": 12.0, "max": 16.0, "min_width": 2.4, "max_aspect": 2.5},
+    "study": {"min": 8.0, "preferred_min": 8.5, "preferred_max": 10.0, "max": 11.5, "min_width": 2.4, "max_aspect": 2.5},
     "staircase": {"min": 5.8, "preferred_min": 6.5, "preferred_max": 8.0, "max": 12.0, "min_width": 2.0, "max_aspect": 3.5},
 }
 
@@ -214,10 +214,34 @@ ROOM_PROGRAM_SPECS: Dict[str, Dict[str, float]] = {
 # standard maximum so that a house can use more of a large plot.  Toilets,
 # parking, passages and the pooja room keep their standard sizes.
 SPACIOUSNESS_FACTORS: Dict[str, float] = {"standard": 1.0, "generous": 1.3, "fill": 1.6}
+# A study is a small room: it never grows.
 ENLARGEABLE_ROOM_TYPES = frozenset({
-    "living", "dining", "kitchen", "bedroom", "master_bedroom", "study",
+    "living", "dining", "kitchen", "bedroom", "master_bedroom",
     "utility", "store", "foyer",
 })
+
+# The size these rooms are kept to when there is a choice (unless the user asks for more).
+# A preference, not a limit: as a hard limit it cost rooms and layout options on uneven plots.
+SIZE_CEILING_SQM: Dict[str, float] = {"living": 30.0, "kitchen": 15.0, "dining": 18.0}
+
+# ── Variants of a room ───────────────────────────────────────────────
+# A variant keeps its room type, so every house rule about that type still applies, but has
+# its own sizes.
+TWO_WHEELER = "two_wheeler"        # parking for motorcycles and scooters, when a car does not fit
+LIVING_DINING = "living_dining"    # the living and the dining room as one
+VARIANT_ROOM_TYPE: Dict[str, str] = {TWO_WHEELER: "parking", LIVING_DINING: "living"}
+VARIANT_PROGRAM_SPECS: Dict[str, Dict[str, float]] = {
+    TWO_WHEELER: {"min": 3.5, "preferred_min": 4.0, "preferred_max": 6.0, "max": 12.0, "min_width": 1.5, "max_aspect": 3.0},
+    LIVING_DINING: {"min": 18.0, "preferred_min": 22.0, "preferred_max": 28.0, "max": 34.0, "min_width": 3.2, "max_aspect": 2.5},
+}
+# Rooms that open from the shared part of the house, never through a bedroom (or a toilet).
+DOOR_PARTNERS: Dict[str, frozenset] = {
+    "pooja": frozenset({"living", "dining", "passage", "corridor", "foyer"}),
+    "utility": frozenset({"kitchen", "dining", "living", "passage", "corridor", "foyer"}),
+}
+# Clear size of a parking space between wall centre lines: (width along the road, depth).
+# A car needs the first; two motorcycles side by side the second.
+BAY_CLEAR_SIZE_M: Dict[str, Tuple[float, float]] = {"": (2.85, 5.15), TWO_WHEELER: (1.5, 2.3)}
 
 
 def size_factor(room_type: str, spaciousness: Optional[str] = None) -> float:
@@ -267,17 +291,17 @@ def scaled_program_specs(spaciousness: Optional[str] = None) -> Dict[str, Dict[s
 
 
 ROOM_AREA_CAPS_SQM: Dict[str, Tuple[float, float]] = {
-    "toilet": (2.8, 5.0),
-    "bathroom": (2.8, 5.0),
+    "toilet": (2.8, 6.0),
+    "bathroom": (2.8, 6.0),
     "kitchen": (7.0, 12.0),
     "dining": (8.0, 14.0),
     "bedroom": (10.0, 15.0),
     "master_bedroom": (12.0, 18.0),
     "living": (14.0, 26.0),
-    "parking": (15.0, 20.0),
+    "parking": (15.0, 32.0),
     "utility": (3.0, 8.0),
     "store": (1.5, 8.0),
-    "study": (8.0, 16.0),
+    "study": (8.0, 11.5),
     "foyer": (3.0, 8.0),
     "pooja": (2.0, 5.0),
     "verandah": (1.5, 25.0),

@@ -21,9 +21,12 @@ import math
 from collections import defaultdict, deque
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+import shapely
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import polylabel, unary_union
 from shapely.validation import explain_validity
+
+from .config import TWO_WHEELER, VARIANT_PROGRAM_SPECS, VARIANT_ROOM_TYPE
 
 
 # ─────────────────────────────────────────────
@@ -84,13 +87,13 @@ DEFAULT_PROGRAM_TABLE: Dict[str, Dict[str, float]] = {
     "kitchen": {"min": 7.0, "max": 12.0, "min_width": 2.0, "max_aspect": 3.0},
     "master_bedroom": {"min": 12.0, "max": 18.0, "min_width": 2.8, "max_aspect": 2.5},
     "bedroom": {"min": 10.0, "max": 15.0, "min_width": 2.4, "max_aspect": 2.5},
-    "attached_toilet": {"min": 3.5, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
-    "common_toilet": {"min": 2.8, "max": 4.0, "min_width": 1.2, "max_aspect": 3.5},
-    "toilet": {"min": 2.8, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
-    "bathroom": {"min": 2.8, "max": 5.0, "min_width": 1.2, "max_aspect": 3.5},
+    "attached_toilet": {"min": 3.5, "max": 6.0, "min_width": 1.2, "max_aspect": 3.5},
+    "common_toilet": {"min": 2.8, "max": 6.0, "min_width": 1.2, "max_aspect": 3.5},
+    "toilet": {"min": 2.8, "max": 6.0, "min_width": 1.2, "max_aspect": 3.5},
+    "bathroom": {"min": 2.8, "max": 6.0, "min_width": 1.2, "max_aspect": 3.5},
     "passage": {"min": 1.2, "max": 25.0, "min_width": 1.0, "max_aspect": 15.0},
     "corridor": {"min": 1.2, "max": 25.0, "min_width": 1.0, "max_aspect": 15.0},
-    "parking": {"min": 15.0, "max": 20.0, "min_width": 2.5, "max_aspect": 3.0},
+    "parking": {"min": 15.0, "max": 32.0, "min_width": 2.5, "max_aspect": 3.0},
     "foyer": {"min": 3.0, "max": 8.0, "min_width": 1.4, "max_aspect": 3.0},
     "utility": {"min": 3.0, "max": 8.0, "min_width": 1.2, "max_aspect": 3.5},
     "store": {"min": 1.5, "max": 8.0, "min_width": 0.9, "max_aspect": 3.5},
@@ -242,6 +245,38 @@ def _angle_diff_deg(a: float, b: float) -> float:
     return min(d, 360.0 - d)
 
 
+def _porch_door_problem(
+    ent: dict, wall: LineString, porch: Optional[Polygon], room: Optional[Polygon], porch_type: str,
+    footprint: Polygon, plot_facing: str,
+) -> Optional[str]:
+    """Why a front door in the wall of a parking space does not work (``None`` when it does)."""
+    if porch_type != "parking" or porch is None or room is None:
+        return "is not a parking space"
+    (x0, y0), (x1, y1) = wall.coords[0], wall.coords[-1]
+    length = math.hypot(x1 - x0, y1 - y0)
+    if length < 1e-6:
+        return "has no wall to stand in"
+    half = 0.5 * float(ent.get("width", 1.2))
+    ux, uy = (x1 - x0) / length, (y1 - y0) / length
+    x, y = float(ent["position"]["x"]), float(ent["position"]["y"])
+    door = LineString([(x - ux * half, y - uy * half), (x + ux * half, y + uy * half)])
+    if any(door.difference(shape.exterior.buffer(0.02)).length > 0.02 for shape in (porch, room)):
+        return "is not in a wall between the two"
+
+    compass = {"north": 0.0, "east": 90.0, "south": 180.0, "west": 270.0}
+    offset = {"front": 0.0, "right": 90.0, "back": 180.0, "left": 270.0}
+    road = (compass.get(plot_facing, 0.0) + offset.get(str(ent.get("side", "front")).lower(), 0.0)) % 360.0
+    corners = list(porch.exterior.coords)
+    for a, b in zip(corners, corners[1:]):
+        edge = LineString([a, b])
+        if (
+            edge.length >= 1.0 and edge.interpolate(0.5, normalized=True).distance(footprint.exterior) < 0.05
+            and _angle_diff_deg(_outward_normal_bearing(edge, porch), road) <= 65.0
+        ):
+            return None
+    return "does not reach the road"
+
+
 # ─────────────────────────────────────────────
 # MAIN AUDIT FUNCTION
 # ─────────────────────────────────────────────
@@ -331,6 +366,10 @@ def audit_candidate(
             corr_polys[cid] = p
 
     all_space_polys: Dict[str, Polygon] = {**room_polys, **corr_polys}
+    # a variant only counts on a room of its own type
+    variants: Dict[str, str] = {
+        r["id"]: r["variant"] for r in rooms_raw if VARIANT_ROOM_TYPE.get(r.get("variant") or "") == room_types[r["id"]]
+    }
     ds_polys: Dict[str, Polygon] = {}
     for d in dead_spaces_raw:
         p = _to_poly(d.get("polygon"))
@@ -385,7 +424,7 @@ def audit_candidate(
             pa, pb = all_space_polys[a_id], all_space_polys[b_id]
             if pa.is_valid and pb.is_valid and pa.intersects(pb):
                 try:
-                    ov = pa.intersection(pb).area
+                    ov = shapely.intersection(pa, pb, grid_size=1e-6).area
                 except Exception:
                     ov = 0.0
                 if ov > area_tol:
@@ -757,6 +796,9 @@ def audit_candidate(
                 spec = prog["toilet"]
         else:
             spec = prog.get(stype)
+        variant = variants.get(sid)
+        if variant:
+            spec = VARIANT_PROGRAM_SPECS[variant]
 
         if spec:
             min_a = spec.get("min", 0.0)
@@ -919,21 +961,31 @@ def audit_candidate(
                 (float(w["start"]["x"]), float(w["start"]["y"])),
                 (float(w["end"]["x"]), float(w["end"]["y"])),
             ])
-            # Check host wall lies on buildable exterior
-            if w_line.distance(buildable_poly.exterior) > 0.1 or w.get("type") != "exterior":
-                detail = {"wall_id": wid, "wall_type": w.get("type")}
-                entrance_failures.append(detail)
-                add_error("ENTRANCE", f"Entrance wall '{wid}' is not on exterior boundary", detail)
+            porch = ent.get("from_room")
+            if porch:
+                problem = _porch_door_problem(ent, w_line, all_space_polys.get(porch), all_space_polys.get(er),
+                                              room_types.get(porch, ""), buildable_poly, plot_facing)
+                if problem:
+                    detail = {"wall_id": wid, "from_room": porch, "problem": problem}
+                    entrance_failures.append(detail)
+                    add_error("ENTRANCE", f"Entrance from '{porch}' {problem}", detail)
+                true_bearing = _outward_normal_bearing(w_line, all_space_polys.get(er) or buildable_poly)
+            else:
+                # Check host wall lies on buildable exterior
+                if w_line.distance(buildable_poly.exterior) > 0.1 or w.get("type") != "exterior":
+                    detail = {"wall_id": wid, "wall_type": w.get("type")}
+                    entrance_failures.append(detail)
+                    add_error("ENTRANCE", f"Entrance wall '{wid}' is not on exterior boundary", detail)
 
-            # Check true outward normal bearing vs direction and road side
-            true_bearing = _outward_normal_bearing(w_line, buildable_poly)
+                # Check true outward normal bearing vs direction and road side
+                true_bearing = _outward_normal_bearing(w_line, buildable_poly)
             facing_map = {"north": 0.0, "east": 90.0, "south": 180.0, "west": 270.0}
             side_offset = {"front": 0.0, "right": 90.0, "back": 180.0, "left": 270.0}
             target_road_bearing = (
                 facing_map.get(plot_facing, 0.0) + side_offset.get(str(ent.get("side", "front")).lower(), 0.0)
             ) % 360.0
 
-            if _angle_diff_deg(true_bearing, target_road_bearing) > 65.0:
+            if not porch and _angle_diff_deg(true_bearing, target_road_bearing) > 65.0:
                 detail = {
                     "wall_id": wid,
                     "wall_normal_deg": round(true_bearing, 1),
@@ -1103,6 +1155,8 @@ def audit_candidate(
             for door in [*doors_raw, *entrances_raw]:
                 if item["room_id"] not in (door.get("from_room"), door.get("to_room"), door.get("room_id")):
                     continue
+                if item["type"] == "bike" and door.get("type") == "shutter":
+                    continue        # they stand just inside the gate they are ridden through
                 way_in = Point(door["position"]["x"], door["position"]["y"]).buffer(0.45 * float(door["width"]))
                 if shape.intersection(way_in).area > 0.005:
                     furniture_failures.append({"id": item["id"], "problem": f"blocks door {door.get('id')}"})
@@ -1112,7 +1166,8 @@ def audit_candidate(
         without = [
             {"room_id": rid, "type": needed}
             for rid, room in room_map.items()
-            for needed in ESSENTIAL_FURNITURE.get(str(room.get("type", "")).lower(), ()) if (rid, needed) not in standing
+            for needed in (("bike",) if variants.get(rid) == TWO_WHEELER else ESSENTIAL_FURNITURE.get(str(room.get("type", "")).lower(), ()))
+            if (rid, needed) not in standing
         ]
         audit_checks.append({
             "name": "FURNITURE_FIT",

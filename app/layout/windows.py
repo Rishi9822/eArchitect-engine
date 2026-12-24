@@ -147,7 +147,7 @@ def generate_windows(
         defaults = get_room_defaults(room_type)
 
         wall_entries = ext_walls_by_room.get(room_id)
-        if not wall_entries:
+        if not wall_entries and not walls:       # with walls at hand: none is long enough for a window
             edges = _find_exterior_edges(room_poly, inner_polygon)
             wall_entries = [(None, e) for e in edges]
 

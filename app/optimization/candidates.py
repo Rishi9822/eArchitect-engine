@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import random
 import time
 from typing import List, Dict, Optional
@@ -21,7 +22,7 @@ from ..config import (
     INTERNAL_CANDIDATE_COUNT,
 )
 from ..layout.bsp import RoomSpec
-from ..layout.strategies import dispatch_strategy
+from ..layout.strategies import dispatch_strategy, plot_search
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,8 @@ def generate_candidates(
     planner: str = PRIMARY_STRATEGY,
     spaciousness: str = "standard",
     vastu: bool = False,
+    deadline: float = math.inf,
+    rescue: bool = False,
 ) -> List[Dict]:
     """
     Generate an internal pool of layout candidates using diverse strategy-variation pairs.
@@ -138,6 +141,18 @@ def generate_candidates(
                 )
 
     if planner == PLOT_STRATEGY:
+        # The improving search copes with uneven plots and extra rooms; the fixed
+        # arrangements are tried when it finds nothing.
+        for i, result in enumerate(plot_search.generate(
+            inner_polygon, specs, facing=facing, road_side=road_side, entrance_width=entrance_width,
+            spaciousness=spaciousness, vastu=vastu, effort=planning_budget_s / PLANNING_BUDGET_S,
+            deadline=deadline,
+            attempts=plot_search.RESCUE_ATTEMPTS if rescue else plot_search.ATTEMPTS,
+        )):
+            result.update(seed=base_seed, candidate_index=i)
+            candidates.append(result)
+        if candidates or rescue:
+            return candidates
         batch = [p for p in pairs if p[1] == PLOT_STRATEGY]
         run(batch)
         if not candidates and any(s.type == "parking" for s in specs):

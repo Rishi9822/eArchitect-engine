@@ -13,10 +13,15 @@ The Engine is the mathematical foundation for the larger **eArchitect SaaS platf
 - **Plot Geometry Validation**: Comprehensive checks for minimum vertices, self-intersections, non-finite coords, zero-length edges, and orientation.
 - **Setback Handling**: Inward buffer calculation with flat/mitre joins and collapse protection.
 - **Plot BSP Planner (main planner)**: Divides the whole buildable polygon into rooms, so the house takes the shape of the irregular plot. Most rooms are rectangular, edge rooms follow the plot's slanted walls, and odd corners become a store, utility or verandah.
+- **Search for uneven plots and long wish lists** (`strategies/plot_search.py`, runs first): the same straight cuts through the whole plot, but improved step by step (simulated annealing with a fixed seed and a counted effort) until every house rule is kept. Land the rooms cannot use becomes garden at the awkward spots of the plot. If not everything fits, extra rooms are left out first, then the staircase, and the car bay last; each is reported.
+- **Arriving through the parking**: the car bay lies on the road and may be irregular in shape (up to 32 m2), as long as a car has a straight way in of 2.85 x 5.15 m. Where it shares a wall with the living room or foyer, **the front door is in that wall** (`entrances[].from_room`): road, parking, living room. Otherwise the door is on the road side beside the bay.
+- **Never silently without parking**: where a car does not fit with the rest of the request, living and dining become one room (`preferences.living_dining`: `auto` | `combined` | `separate`) or a space for motorcycles of at least 1.5 x 2.3 m is planned (room `variant: "two_wheeler"`), with the warning `LIVING_DINING_COMBINED` or `TWO_WHEELER_PARKING`.
+- **Room sizes of a home**: a study stays under 11.5 m2 and never grows with the plot; living, dining and kitchen are kept to about 30, 18 and 15 m2 when there is a choice (a preference, not a limit), unless more is asked for. A pooja room or utility is never entered through a bedroom or toilet.
 - **Staircase to the roof**: Planned by default, also for a ground-floor-only house (`preferences.staircase`).
 - **Furniture**: Beds, wardrobes, kitchen counter, sanitary ware, dining table, car and stair flights are placed to scale, clear of door swings, which proves that they fit; the audit checks them independently.
 - **Editing**: Move walls, swap rooms, or lock rooms and plan the rest again (`POST /api/v1/layouts/edit`).
 - **Vastu**: Optional preference (`preferences.vastu`) with a report per room. It chooses between sound plans and never overrides a building rule.
+- **More options**: when the main planner finds fewer layouts than asked for, the same rooms are arranged differently inside the same plot-shaped house (`app/layout/alternatives.py`), then a mirrored plan is offered. A rectangular house is used only when no plot-shaped plan exists. Fewer options are returned when no sound, clearly different one can be found.
 - **Architect Planner (footprint-first, the backup)**: Works like a draftsperson on irregular plots. It rotates the plot into a street-aligned frame, plans one or two orthogonal blocks of rooms (public front block, private rear block with a passage; or public and private columns around a central passage; or a single column along a side passage for narrow plots), and fits the blocks inside the polygon. Rooms tile the footprint exactly, so there are no slivers, dead corners or oddly shaped rooms; leftover plot land is reported as open yard (`open_land_area_sqm`).
 - **Independent Architectural Audit**: Every candidate is checked by `app/layout_audit.py` (polygon hygiene, closed envelope, openings, toilet access, circulation, room sizes, light and ventilation, entrance, area accounting, orthogonality). Invalid candidates are never returned as results; a request with no valid layout gets `422 LAYOUT_INFEASIBLE`.
 - **Graceful Degradation**: If the full programme cannot fit, the engine retries as a 1BHK (then without a separate dining room) and says so in a `PROGRAM_DEGRADED` warning; parking that cannot be fitted is reported as `OPTIONAL_ROOM_OMITTED`.
@@ -68,7 +73,11 @@ app/
 │
 ├── layout/
 │   ├── frame.py                     # Road-aligned (u, v) frame for irregular plots
-│   ├── strategies/architect.py      # Footprint-first architect planner (primary engine)
+│   ├── strategies/plot_search.py    # Main planner: improves plans until all rules are kept
+│   ├── strategies/plot_bsp.py       # Plot-shaped planning: cuts, room sizes, fixed arrangements
+│   ├── ground.py                    # How much two plans differ
+│   ├── alternatives.py              # More options: the same rooms arranged differently
+│   ├── strategies/architect.py      # Footprint-first architect planner (backup)
 │   ├── strategies/*.py              # Legacy BSP strategies (fallback only)
 │   ├── bsp.py                       # Constraint-aware BSP (room specs, legacy generator)
 │   ├── room_assignment.py           # Assignment validation & overlap detection
@@ -117,7 +126,7 @@ app/
 - `POST /api/v1/layouts/edit` — change a plan the engine made before
 
 The engine keeps nothing between requests. Send `plot`, `rooms`, `entrance` and `preferences` exactly as in the generate request, the
-rooms of the candidate as `plan` (`{"rooms": [{"id", "type", "polygon"}], "spaciousness", "added_rooms"}`), and one `operation`:
+rooms of the candidate as `plan` (`{"rooms": [{"id", "type", "variant", "polygon"}], "spaciousness", "added_rooms"}`; `variant` only where the candidate has one), and one `operation`:
 
 | `kind` | Fields | Result |
 |---|---|---|
@@ -161,7 +170,8 @@ returned with its errors, so that the user can see why. `replan` only returns va
     "ventilation_priority": true,
     "natural_light_priority": true,
     "staircase": true,
-    "vastu": false
+    "vastu": false,
+    "living_dining": "auto"
   },
   "candidate_count": 3,
   "seed": 42
@@ -317,7 +327,7 @@ Requests are bounded to protect the engine: at most 200 plot vertices, coordinat
 |---|---|---|
 | `ENGINE_ALLOWED_ORIGINS` | local dev origins | Comma-separated CORS origins. Credentials are never allowed. |
 | `ENGINE_LOG_LEVEL` | `INFO` | Logging level |
-| `ENGINE_REQUEST_TIMEOUT_S` | `60` | Wall-clock limit per generate request (504 beyond it) |
+| `ENGINE_REQUEST_TIMEOUT_S` | `90` | Wall-clock limit per generate request (504 beyond it) |
 | `ENGINE_MAX_CONCURRENT` | `4` | Layouts computed at the same time |
 | `ENGINE_VERSION` / `ENGINE_BUILD` | `2.1.0` / git sha + time | Reported in responses |
 
@@ -333,6 +343,11 @@ pip install -r requirements-dev.txt   # runtime + test tooling (requirements.txt
 ### 2. Run Tests
 ```bash
 pytest tests/ -v
+```
+Layout quality is measured by two benchmarks; run them before and after any change to a planner:
+```bash
+python -m benchmarks.layout_benchmark --out after.json --compare before.json                  # 36 tidy cases
+python -m benchmarks.irregular_benchmark --workers 4 --out after.json --compare before.json   # 92 uneven plots, all road sides, extra rooms
 ```
 
 ### 3. Start Development Server
@@ -379,7 +394,7 @@ Estimator Module (Materials, Pricing, Labor, Rates, Regional Factors)
   bedroom column (bedroom + attached toilet / toilet pair) on each side. This is what makes 3 BHK and larger
   programmes plannable on plots with a 10-14 m frontage.
 - **`preferences.spaciousness`**: `"standard"` (default) or `"generous"`. Generous raises the size ceiling of
-  living, dining, kitchen, bedrooms, study, utility, store and foyer by 30% (toilets, parking, passages and the
+  living, dining, kitchen, bedrooms, utility, store and foyer by 30% (toilets, parking, passages, the study and the
   pooja room stay standard). The planner, early gate, audit and scorer all use the same scaled limits.
 - **Graduated fallback**: if no valid layout exists, smaller programmes are tried in turn (no extras → one bedroom
   fewer → ... → 1 BHK → 1 BHK without dining; finally with the master bedroom planned as an ordinary bedroom).

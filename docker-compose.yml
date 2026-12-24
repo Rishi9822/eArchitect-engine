@@ -14,7 +14,7 @@ services:
       # Explicit origins only (comma separated). Never "*" with a real deployment.
       - ENGINE_ALLOWED_ORIGINS=http://localhost:3000
       - ENGINE_LOG_LEVEL=INFO
-      - ENGINE_REQUEST_TIMEOUT_S=60
+      - ENGINE_REQUEST_TIMEOUT_S=90
       - ENGINE_MAX_CONCURRENT=4
 
     # healthcheck comes from the Dockerfile

@@ -36,24 +36,23 @@ def test_two_bhk_on_a_notched_plot_has_a_car_bay(client):
 
 
 def _capture_planner_input(client, monkeypatch, plot, programme):
-    from app.optimization import candidates
+    from app.services import layout_service
 
-    seen = {}
-    real = candidates.dispatch_strategy
+    seen = []
+    real = layout_service.generate_candidates
 
     def spy(**kwargs):
-        seen.setdefault(kwargs["variation"], kwargs)
+        seen.append(kwargs)
         return real(**kwargs)
 
-    monkeypatch.setattr(candidates, "dispatch_strategy", spy)
+    monkeypatch.setattr(layout_service, "generate_candidates", spy)
     client.post(URL, json=_request(plot, programme))
-    return seen
+    return seen[0]
 
 
 def test_plan_does_not_depend_on_machine_speed(client, monkeypatch):
     """The search is limited by work, not by the clock: a slow clock gives the same house."""
     kwargs = _capture_planner_input(client, monkeypatch, "skewed", "3bhk")
-    kwargs = next(iter(kwargs.values()))         # the same plot and rooms go to every planner
 
     def plan():
         result = architect.generate(

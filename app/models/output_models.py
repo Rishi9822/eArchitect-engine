@@ -60,6 +60,7 @@ class RoomOutput(BaseModel):
     """A generated room with geometry and metadata."""
     id: str
     type: str
+    variant: Optional[str] = None      # "two_wheeler" parking or a "living_dining" room
     area_sqft: float
     area_sqm: float
     polygon: List[Coordinate]
@@ -177,6 +178,7 @@ class EntranceOutput(BaseModel):
     width: float
     wall_id: Optional[str] = None
     room_id: Optional[str] = None
+    from_room: Optional[str] = None    # the parking space one enters from, when the door is in its wall
     direction: str = ""
 
 

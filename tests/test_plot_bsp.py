@@ -119,18 +119,19 @@ def test_strip_that_falls_apart_is_refused():
 # ── planner contract ─────────────────────────────────────────────────────
 
 def _plan_inputs(client, monkeypatch, plot, programme):
-    from app.optimization import candidates
+    """What the service hands to the planners: buildable polygon, rooms, facing, ..."""
+    from app.services import layout_service
 
-    seen = {}
-    real = candidates.dispatch_strategy
+    seen = []
+    real = layout_service.generate_candidates
 
     def spy(**kwargs):
-        seen.setdefault(kwargs["strategy"], kwargs)
+        seen.append(kwargs)
         return real(**kwargs)
 
-    monkeypatch.setattr(candidates, "dispatch_strategy", spy)
+    monkeypatch.setattr(layout_service, "generate_candidates", spy)
     client.post(URL, json=_request(plot, programme))
-    return seen["plot_bsp"]
+    return seen[0]
 
 
 def test_planner_is_deterministic_and_leaves_no_wall_stubs(client, monkeypatch):
@@ -202,7 +203,8 @@ def test_difficult_plots_get_a_plot_shaped_house_with_a_car_bay(client, plot, pr
     assert best["footprint"]["area_sqm"] / body["buildable_area"]["area_sqm"] >= least
     bay = best["parking"][0]["room_id"]
     living = next(r["id"] for r in best["rooms"] if r["type"] == "living")
-    assert any({d["from_room"], d["to_room"]} == {bay, living} for d in best["doors"])
+    ways = [*best["doors"], *({"from_room": e.get("from_room"), "to_room": e["room_id"]} for e in best["entrances"])]
+    assert any({w["from_room"], w["to_room"]} == {bay, living} for w in ways)     # the front door counts
     assert any(r["type"] == "staircase" for r in best["rooms"])
 
 

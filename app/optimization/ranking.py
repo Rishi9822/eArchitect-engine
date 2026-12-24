@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 # Between layouts of about the same quality, the one that uses more of the plot comes first.
-LAND_USE_RANK_WEIGHT = 0.05
+LAND_USE_RANK_WEIGHT = 0.12
 VASTU_RANK_WEIGHT = 0.25          # only candidates of a request that asks for Vastu have a Vastu score
 
 

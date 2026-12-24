@@ -67,6 +67,8 @@ TABLES: Tuple[Tuple[float, float], ...] = ((1.8, 0.9), (1.5, 0.9), (1.2, 0.8), (
 CHAIR_DEPTH_M = 0.6               # chairs in use on the two long sides of the table
 CARS: Tuple[Size, ...] = ((1.8, 4.4), (1.7, 4.0))
 CAR_SIDE_M = 0.35                 # to open a car door (one side may be against the wall)
+BIKE_M: Size = (0.7, 1.9)          # a motorcycle
+BIKE_GAP_M = 0.3
 
 ROOM_PIECES: Dict[str, Tuple[Piece, ...]] = {
     "master_bedroom": (BED_DOUBLE, WARDROBE, DESK),
@@ -281,6 +283,27 @@ def _place_car(room: _Room, road_door: Optional[LineString]) -> bool:
     return False
 
 
+def _place_bikes(room: _Room, road_door: Optional[LineString]) -> None:
+    """Up to two motorcycles side by side, nose away from the road, clear of the doors."""
+    floor = room.floor.buffer(2e-3)
+    width, length = BIKE_M
+    for o, u, v, wall in sorted(_edges(room.floor), key=lambda e: e[3]):
+        if road_door is not None and abs(float(u @ _direction(road_door))) < 0.9:
+            continue            # they come in through the gate
+        depth = max(float((np.array(c) - o) @ v) for c in room.floor.exterior.coords)
+        x = 0.05
+        while x + width <= wall - 0.05 + 1e-9 and len(room.items) < 2:
+            for y in (depth - length - 0.05, 0.5 * (depth - length), 0.05):      # as far from the road as it goes
+                box_ = _boxes(o, u, v, np.array([x]), width, y, y + length)[0]
+                if y >= 0.0 and floor.covers(box_) and not any(box_.intersection(door).area > 1e-4 for door in room.doors):
+                    room.add("bike", list(box_.exterior.coords)[:4])
+                    x += width + BIKE_GAP_M - 0.1
+                    break
+            x += 0.1
+        if room.items:
+            return
+
+
 def _direction(line: LineString) -> np.ndarray:
     a, b = np.asarray(line.coords)[0], np.asarray(line.coords)[-1]
     return (b - a) / max(1e-9, float(np.hypot(*(b - a))))
@@ -293,6 +316,7 @@ def furnish(
     doors: Sequence[dict],
     windows: Sequence[dict],
     entrances: Sequence[dict],
+    two_wheeler_spaces: Sequence[str] = (),
 ) -> Tuple[List[dict], List[dict]]:
     """Furnish every room.
 
@@ -305,7 +329,8 @@ def furnish(
         for rid, floor in floors.items() if floor is not None and not floor.is_empty
     }
     shutters: Dict[str, LineString] = {}
-    openings = [(d, [d.get("from_room"), d.get("to_room")]) for d in doors] + [(e, [e.get("room_id")]) for e in entrances]
+    openings = [(d, [d.get("from_room"), d.get("to_room")]) for d in doors]
+    openings += [(e, [e.get("room_id"), e.get("from_room")]) for e in entrances]
     for opening, ids in openings:
         wall = lines.get(opening.get("wall_id"))
         if wall is None:
@@ -334,7 +359,9 @@ def furnish(
     missing: List[dict] = []
     for rid in sorted(rooms):
         room = rooms[rid]
-        if room.type == "parking":
+        if room.type == "parking" and rid in two_wheeler_spaces:
+            _place_bikes(room, shutters.get(rid))
+        elif room.type == "parking":
             _place_car(room, shutters.get(rid))
         elif room.type == "staircase":
             _place_stairs(room)
@@ -345,7 +372,8 @@ def furnish(
         if room.type == "living" and not has_dining:
             _place_free(room, "dining_table", TABLES[1:], CHAIR_DEPTH_M)
         placed = {item["type"] for item in room.items}
-        missing += [{"room_id": rid, "room_type": room.type, "type": kind} for kind in ESSENTIAL.get(room.type, ()) if kind not in placed]
+        needed = ("bike",) if rid in two_wheeler_spaces else ESSENTIAL.get(room.type, ())
+        missing += [{"room_id": rid, "room_type": room.type, "type": kind} for kind in needed if kind not in placed]
         items += room.items
     return items, missing
 

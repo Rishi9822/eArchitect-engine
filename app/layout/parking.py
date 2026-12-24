@@ -18,6 +18,8 @@ from typing import List, Dict, Optional, Tuple
 from shapely.geometry import Polygon, LineString, Point, MultiLineString
 
 from ..config import (
+    BAY_CLEAR_SIZE_M,
+    TWO_WHEELER,
     PARKING_MIN_WIDTH_M,
     PARKING_MIN_LENGTH_M,
     PARKING_CLEARANCE_M,
@@ -34,6 +36,12 @@ from ..geometry.polygon_utils import min_dimension, max_dimension, polygon_exter
 from .entrance import _road_side_boundary
 
 logger = logging.getLogger(__name__)
+
+# (narrowest, widest) roller shutter or gate of a parking space
+SHUTTER_WIDTHS_M: Dict[str, Tuple[float, float]] = {
+    "": (MIN_PARKING_SHUTTER_WIDTH_M, PARKING_SHUTTER_WIDTH_M),
+    TWO_WHEELER: (0.9, 1.5),
+}
 
 
 def place_fixed_parking(
@@ -144,6 +152,7 @@ def generate_parking_shutter_door(
     facing: str,
     room_id: str = "parking_0",
     door_id: str = "D_shutter",
+    variant: str = "",
 ) -> Optional[dict]:
     """
     Generate an exterior shutter door on the parking room's road-facing exterior wall:
@@ -182,7 +191,8 @@ def generate_parking_shutter_door(
 
     # 0.30 m of wall on both sides (plus a rounding margin); a bay a little under 3 m gets a narrower shutter
     fitting = math.floor((best_len - 2 * 0.31) * 100.0) / 100.0
-    width = min(PARKING_SHUTTER_WIDTH_M, max(MIN_PARKING_SHUTTER_WIDTH_M, fitting))
+    narrowest, widest = SHUTTER_WIDTHS_M[variant]
+    width = min(widest, max(narrowest, fitting))
     mid = best_seg.interpolate(0.5, normalized=True)
     return {
         "id": door_id,
@@ -200,6 +210,7 @@ def validate_parking(
     inner_polygon: Polygon,
     facing: str,
     road_side: str,
+    variant: str = "",
 ) -> dict:
     """
     Validate parking dimensions and road accessibility.
@@ -216,8 +227,9 @@ def validate_parking(
     width = min_dimension(parking_poly)
     length = max_dimension(parking_poly)
 
-    meets_width = width >= PARKING_MIN_WIDTH_M * 0.85  # small tolerance
-    meets_length = length >= PARKING_MIN_LENGTH_M * 0.85
+    least_width, least_length = BAY_CLEAR_SIZE_M[variant] if variant else (PARKING_MIN_WIDTH_M, PARKING_MIN_LENGTH_M)
+    meets_width = width >= least_width * 0.85  # small tolerance
+    meets_length = length >= least_length * 0.85
 
     # Check road access: parking should touch road-facing boundary
     road_boundary = _road_side_boundary(inner_polygon, road_side, facing)
@@ -253,6 +265,7 @@ def generate_parking_entities(
     inner_polygon: Polygon,
     facing: str,
     road_side: str,
+    variants: Optional[Dict[str, str]] = None,
 ) -> List[dict]:
     """
     Generate parking entities from parking room polygons.
@@ -275,7 +288,8 @@ def generate_parking_entities(
         if rtype != "parking":
             continue
 
-        validation = validate_parking(poly, inner_polygon, facing, road_side)
+        variant = (variants or {}).get(room_id, "")
+        validation = validate_parking(poly, inner_polygon, facing, road_side, variant)
 
         coords = [
             {"x": round(x, 4), "y": round(y, 4)}
@@ -286,7 +300,7 @@ def generate_parking_entities(
             "id": f"P{counter:03d}",
             "room_id": room_id,
             "polygon": coords,
-            "vehicle_type": "car",
+            "vehicle_type": variant or "car",
             "width_m": validation["width_m"],
             "length_m": validation["length_m"],
             "area_sqft": round(poly.area * SQ_M_TO_SQ_FT, 2),

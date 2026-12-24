@@ -18,12 +18,12 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
-from ..config import PARKING_FIXED_LENGTH_M, PARKING_FIXED_WIDTH_M
 from .bsp import RoomSpec
 from .frame import Frame, road_frame, to_uv, to_xy
 from .strategies.architect import Leaf, Split, _allocate, _largest_polygon, _leaves, _Program
 from .strategies.plot_bsp import (
-    _carve, _Cell, _least_width, _rule_problem, _score, _shape_problem, _Shape, _Sizer,
+    bay_size,
+    _carve, _Cell, _least_width, _rule_problem, _score, _shape_problem, _Shape, _Sizer, clear_way_in,
 )
 
 Interval = Tuple[float, float]
@@ -195,16 +195,23 @@ def _chains(plan: EditablePlan) -> List[_Chain]:
     return out
 
 
-def _is_passage(plan: EditablePlan, edges: Sequence[_Edge]) -> bool:
-    return bool(edges) and all(plan.kind(e.room) in PASSAGES for e in edges)
+def _long_sides(plan: EditablePlan, edges: Sequence[_Edge]) -> Set[str]:
+    """Passages that run along this wall (at its end wall a passage only gets longer or shorter)."""
+    out = set()
+    for e in edges:
+        if plan.kind(e.room) in PASSAGES:
+            u0, v0, u1, v1 = plan.cells[e.room].bounds
+            if e.hi - e.lo > min(u1 - u0, v1 - v0) + 0.3:
+                out.add(e.room)
+    return out
 
 
 def _other_side(plan: EditablePlan, chain: _Chain, chains: Sequence[_Chain]) -> Optional[_Chain]:
     """The opposite wall of the passage this wall belongs to: both move, the passage keeps its width."""
     for edges, sign in ((chain.high, 1.0), (chain.low, -1.0)):
-        if not _is_passage(plan, edges):
+        passage = _long_sides(plan, edges)
+        if not passage:
             continue
-        passage = {e.room for e in edges}
         options = [
             c for c in chains
             if c.axis == chain.axis and (c.level - chain.level) * sign > 0.3
@@ -237,12 +244,15 @@ def _shifted(plan: EditablePlan, chain: _Chain, distance: float) -> Dict[str, Po
             if abs(hi - max(e.hi for e in growing)) < 1e-3 and abs(hi - max(e.hi for e in shrinking)) < 1e-3:
                 hi = far
         piece = land.intersection(_slab(chain.axis, chain.level, target, lo, hi))
+        if shrinking:                     # the wall stays straight where open land lies behind part of it
+            open_land = plan.plot.difference(house).intersection(_slab(chain.axis, chain.level, target, edge.lo, edge.hi))
+            piece = shapely.set_precision(piece.union(open_land), 1e-6)
         if not shrinking and (piece.area < 0.98 * abs(distance) * (hi - lo) or piece.intersection(house).area > 1e-3):
             raise EditError("The wall would leave the buildable part of the plot, or run into another room.")
         gains.append(piece)
         cells[edge.room] = _solid(cells[edge.room].union(piece), edge.room)
     if growing:
-        taken = unary_union(gains)
+        taken = unary_union(gains + [_slab(chain.axis, chain.level, target, e.lo, e.hi) for e in shrinking])
     else:
         taken = _slab(chain.axis, chain.level, target, -far, far)       # an outside wall moves inwards
     for edge in shrinking:
@@ -328,15 +338,14 @@ def movable_walls(plan: EditablePlan, sizer: _Sizer) -> List[dict]:
     out: List[dict] = []
     for chain in chains:
         lo, hi = chain.extent
-        if hi - lo < MIN_WALL_M or _is_passage(plan, chain.low + chain.high):
+        if hi - lo < MIN_WALL_M or all(plan.kind(e.room) in PASSAGES for e in chain.low + chain.high):
             continue
         low, high = chain.low, chain.high
         partner = _other_side(plan, chain, chains)
-        if partner is not None:           # look past the passage
-            if _is_passage(plan, high):
-                high = partner.high
-            else:
-                low = partner.low
+        if partner is not None:           # both walls of the passage move: look past it
+            passage = _long_sides(plan, chain.low + chain.high)
+            low = tuple(e for e in chain.low + partner.low if e.room not in passage)
+            high = tuple(e for e in chain.high + partner.high if e.room not in passage)
         limits = []
         for giving, taking, sign in ((high, low, 1.0), (low, high, -1.0)):
             reach = [_can_give(plan, e, chain.axis, sizer) for e in giving] + [_can_take(plan, e, sizer) for e in taking]
@@ -362,7 +371,8 @@ def _can_give(plan: EditablePlan, edge: _Edge, axis: int, sizer: _Sizer) -> floa
     bounds = cell.poly.bounds
     size = bounds[axis + 2] - bounds[axis]
     if cell.spec.type == "parking":
-        return size - (PARKING_FIXED_WIDTH_M if axis == 0 else PARKING_FIXED_LENGTH_M)
+        width, length = bay_size(cell.spec)
+        return clear_way_in(cell) - width if axis == 0 else size - length
     return min(size - _least_width(cell), (cell.poly.area - sizer.leaf(cell.spec).lo) / (edge.hi - edge.lo))
 
 

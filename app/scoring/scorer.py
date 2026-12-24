@@ -24,7 +24,7 @@ from typing import List, Dict, Optional
 
 from shapely.geometry import Polygon
 
-from ..config import SCORE_WEIGHTS, SQ_M_TO_SQ_FT, get_room_defaults, ROOM_AREA_CAPS_SQM, ROOM_PROGRAM_SPECS
+from ..config import SCORE_WEIGHTS, SQ_M_TO_SQ_FT, get_room_defaults, ROOM_AREA_CAPS_SQM, ROOM_PROGRAM_SPECS, VARIANT_PROGRAM_SPECS
 from ..geometry.polygon_utils import aspect_ratio, is_polygon_orthogonal
 from .adjacency import score_adjacency
 from .metrics import (
@@ -71,6 +71,7 @@ def _score_program_fit(
     room_polygons_dict: Dict[str, Polygon],
     room_types: Dict[str, str],
     program_specs: Optional[Dict[str, Dict[str, float]]] = None,
+    variants: Optional[Dict[str, str]] = None,
 ) -> float:
     """
     Score program fit against ROOM_PROGRAM_SPECS [min, preferred, max].
@@ -83,7 +84,7 @@ def _score_program_fit(
     fits = []
     for rid, poly in room_polygons_dict.items():
         rtype = room_types.get(rid, "").lower()
-        spec = (program_specs or ROOM_PROGRAM_SPECS).get(rtype)
+        spec = VARIANT_PROGRAM_SPECS.get((variants or {}).get(rid, "")) or (program_specs or ROOM_PROGRAM_SPECS).get(rtype)
         if spec:
             cap_min = spec["min"]
             pref_min = spec.get("preferred_min", cap_min)
@@ -188,6 +189,7 @@ def score_layout(
     orthogonality_ratio: Optional[float] = None,
     carpet_area_sqm: Optional[float] = None,
     program_specs: Optional[Dict[str, Dict[str, float]]] = None,
+    variants: Optional[Dict[str, str]] = None,
 ) -> dict:
     """
     Compute comprehensive quality scores for a generated layout.
@@ -203,7 +205,7 @@ def score_layout(
 
     # Individual metrics
     # STEP 2E: Replace the reward in "buildable_utilization" with "program_fit"
-    program_fit = _score_program_fit(room_polygons_dict, room_types, program_specs)
+    program_fit = _score_program_fit(room_polygons_dict, room_types, program_specs, variants)
     util = program_fit
     coverage = _score_building_coverage(room_polygons_list, plot_polygon, corridor_area=corridor_area)
     aspect = _score_aspect_quality(room_polygons_dict, room_types)

@@ -29,3 +29,4 @@ pytest.ini
 docker_sample_response.json
 sample_response.json
 impossible_response.json
+benchmarks

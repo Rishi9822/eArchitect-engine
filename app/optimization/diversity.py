@@ -16,6 +16,10 @@ from .fingerprint import deduplicate_candidates
 logger = logging.getLogger(__name__)
 
 
+# Average difference in room size that makes a mirrored arrangement a layout of its own
+MIN_MIRROR_AREA_DIFFERENCE_M2 = 0.75
+
+
 def _centroid_distance(rooms_a: List[dict], rooms_b: List[dict]) -> float:
     """Compute average centroid displacement between two candidate layouts."""
     map_a = {r["id"]: r for r in rooms_a}
@@ -165,9 +169,6 @@ def select_diverse_candidates(
     """
     if not candidates:
         return []
-    if len(candidates) <= target_count:
-        return candidates
-
     # Synthetic unit tests may lack doors altogether; keep fallback simple
     has_topology_data = any(bool(c.get("doors")) for c in candidates)
     if not has_topology_data:
@@ -210,6 +211,14 @@ def select_diverse_candidates(
             break
         _add_if_new(c)
 
-    # 5. If fewer distinct signatures than target_count, keep only distinct ones
-    # unless caller explicitly requested >1 and there are distinct variations
+    # 5. Slots left: on an irregular plot the mirrored arrangement is a different house.
+    # A true mirror image has the same room sizes and is still left out.
+    for c in candidates:
+        if len(selected) >= target_count:
+            break
+        if not any(c is s for s in selected) and all(
+            _area_difference(c.get("rooms", []), s.get("rooms", [])) >= MIN_MIRROR_AREA_DIFFERENCE_M2 for s in selected
+        ):
+            selected.append(c)
+
     return selected[:target_count]

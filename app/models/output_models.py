@@ -17,6 +17,8 @@ from .common import Coordinate
 
 class LayoutMetadata(BaseModel):
     """Top-level identifiers for a generated layout."""
+    # room-size range the plan was made with ("auto" requests report what was chosen)
+    spaciousness: str = "standard"
     id: str
     version: str = "1.0"
     engine_version: str
@@ -103,14 +105,40 @@ class WallSegment(BaseModel):
     room_b: Optional[str] = None   # Room ID on other side (null for exterior)
 
 
+class WallOutline(BaseModel):
+    """Walls as drawn: joined at the corners, with doors, windows and entrance cut out."""
+    type: Literal["exterior", "interior"]
+    boundary: List[Coordinate]
+    holes: List[List[Coordinate]] = Field(default_factory=list)
+
+
+# ─────────────────────────────────────────────
+# FURNITURE
+# ─────────────────────────────────────────────
+
+class FurnitureItem(BaseModel):
+    """A piece of furniture, a car or the stair, at its real size.
+
+    ``polygon`` starts with the two corners at its back (against the wall; for the
+    stair the edge you step onto) and goes on with the two at its front.
+    """
+    id: str
+    room_id: str
+    type: str
+    polygon: List[Coordinate]
+    width_m: float
+    depth_m: float
+    details: Dict[str, Any] = Field(default_factory=dict)
+
+
 # ─────────────────────────────────────────────
 # DOORS
 # ─────────────────────────────────────────────
 
 class DoorOutput(BaseModel):
-    """An internal or entrance door."""
+    """An internal or entrance door, or an opening without a leaf (staircase)."""
     id: str
-    type: Literal["main_entrance", "internal", "service", "shutter"]
+    type: Literal["main_entrance", "internal", "service", "shutter", "opening"]
     width: float
     position: Coordinate
     wall_id: Optional[str] = None
@@ -341,14 +369,46 @@ class ValidationOutput(BaseModel):
 # CANDIDATE
 # ─────────────────────────────────────────────
 
+class MovableWall(BaseModel):
+    """A wall the user may drag: ``distance`` in metres along ``normal``, from ``min`` to ``max``."""
+    start: Coordinate
+    end: Coordinate
+    normal: Coordinate
+    min: float
+    max: float
+    rooms: List[str]
+
+
+class VastuRuleOutput(BaseModel):
+    """How well one room (or the entrance) stands by Vastu."""
+    room_id: str
+    type: str
+    zone: Literal["N", "NE", "E", "SE", "S", "SW", "W", "NW", "C"]
+    rating: Literal["ideal", "acceptable", "avoid"]
+    ideal: List[str]
+    weight: float
+
+
+class VastuOutput(BaseModel):
+    score: float
+    rules: List[VastuRuleOutput]
+
+
 class CandidateLayout(BaseModel):
     """A single candidate layout with all data."""
     id: str
     strategy: str
     variation: Optional[str] = None
     is_fallback: bool = False
+    # room-size range this plan was made with, and side spaces the planner added by itself
+    spaciousness: str = "standard"
+    added_rooms: List[str] = Field(default_factory=list)
+    footprint: Optional[Dict[str, Any]] = None
     rooms: List[RoomOutput]
     walls: List[WallSegment]
+    wall_outlines: List[WallOutline] = Field(default_factory=list)
+    furniture: List[FurnitureItem] = Field(default_factory=list)
+    movable_walls: List[MovableWall] = Field(default_factory=list)
     doors: List[DoorOutput]
     windows: List[WindowOutput]
     entrances: List[EntranceOutput]
@@ -359,6 +419,7 @@ class CandidateLayout(BaseModel):
     measurements: MeasurementsOutput
     metrics: MetricsOutput
     score: ScoreBreakdown
+    vastu: Optional[VastuOutput] = None        # only when ``preferences.vastu`` is set
     validation: ValidationOutput
     audit: List[Dict[str, Any]] = Field(default_factory=list)
     corridors: List[CorridorOutput] = Field(default_factory=list)

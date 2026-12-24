@@ -64,6 +64,17 @@ class LayoutInfeasibleError(EngineError):
         super().__init__("LAYOUT_INFEASIBLE", message, 422, details)
 
 
+class EditInvalidError(EngineError):
+    """The change cannot be made at all (the plan stays as it was)."""
+    def __init__(self, message: str, **details):
+        super().__init__("EDIT_INVALID", message, 422, details)
+
+
+class EditNoAlternativeError(EngineError):
+    def __init__(self, message: str, **details):
+        super().__init__("EDIT_NO_ALTERNATIVE", message, 422, details)
+
+
 class RequestTimeoutError(EngineError):
     def __init__(self, message: str, **details):
         super().__init__("REQUEST_TIMEOUT", message, 504, details)

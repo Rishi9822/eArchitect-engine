@@ -19,12 +19,13 @@ UNIFIED ANGLE & BEARING CONVENTION:
 """
 from __future__ import annotations
 
+import heapq
 import math
 import logging
 from typing import List, Tuple, Optional, Union
 
 from shapely.geometry import Polygon, LineString, MultiPolygon
-from shapely.ops import split, unary_union, polylabel
+from shapely.ops import split, unary_union
 
 from ..config import (
     MIN_POLYGON_AREA_SQM,
@@ -42,74 +43,45 @@ logger = logging.getLogger(__name__)
 # MEASUREMENTS
 # ─────────────────────────────────────────────
 
-def aspect_ratio(poly: Polygon) -> float:
-    """
-    Bounding-box aspect ratio (always ≥ 1.0).
+def _rotated_sides(poly: Polygon) -> Tuple[float, float]:
+    """(shorter, longer) side of the smallest rectangle, at any angle, around the polygon.
 
-    Uses minimum rotated rectangle for more accuracy with rotated rooms.
+    Several rectangles can be equally small (always so around a triangle); the
+    longest of them counts, so the answer does not depend on rounding.
     """
-    try:
-        rect = poly.minimum_rotated_rectangle
-        coords = list(rect.exterior.coords)
-        edge1 = math.sqrt(
-            (coords[1][0] - coords[0][0]) ** 2 +
-            (coords[1][1] - coords[0][1]) ** 2
-        )
-        edge2 = math.sqrt(
-            (coords[2][0] - coords[1][0]) ** 2 +
-            (coords[2][1] - coords[1][1]) ** 2
-        )
-        w, h = max(edge1, edge2), min(edge1, edge2)
-    except Exception:
+    hull = poly.convex_hull
+    if not isinstance(hull, Polygon) or hull.is_empty:
         minx, miny, maxx, maxy = poly.bounds
-        w = maxx - minx
-        h = maxy - miny
+        return min(maxx - minx, maxy - miny), max(maxx - minx, maxy - miny)
+    pts = [c[:2] for c in hull.exterior.coords[:-1]]
+    boxes: List[Tuple[float, float]] = []
+    for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1e-9:
+            continue
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        along = [x * ux + y * uy for x, y in pts]
+        across = [y * ux - x * uy for x, y in pts]
+        a, b = max(along) - min(along), max(across) - min(across)
+        boxes.append((min(a, b), max(a, b)))
+    smallest = min(a * b for a, b in boxes)
+    return max((box for box in boxes if box[0] * box[1] <= smallest * (1.0 + 1e-6)), key=lambda box: box[1])
 
-    if h < 1e-6:
-        return float("inf")
-    return w / h
+
+def aspect_ratio(poly: Polygon) -> float:
+    """Length divided by width (always >= 1.0) of the smallest rotated rectangle around the polygon."""
+    short, long = _rotated_sides(poly)
+    return long / short if short >= 1e-6 else float("inf")
 
 
 def min_dimension(poly: Polygon) -> float:
-    """
-    Estimate the minimum width/depth of a polygon.
-
-    Uses the shorter side of the minimum rotated rectangle.
-    """
-    try:
-        rect = poly.minimum_rotated_rectangle
-        coords = list(rect.exterior.coords)
-        edge1 = math.sqrt(
-            (coords[1][0] - coords[0][0]) ** 2 +
-            (coords[1][1] - coords[0][1]) ** 2
-        )
-        edge2 = math.sqrt(
-            (coords[2][0] - coords[1][0]) ** 2 +
-            (coords[2][1] - coords[1][1]) ** 2
-        )
-        return min(edge1, edge2)
-    except Exception:
-        minx, miny, maxx, maxy = poly.bounds
-        return min(maxx - minx, maxy - miny)
+    """Width of a polygon: the shorter side of the smallest rotated rectangle around it."""
+    return _rotated_sides(poly)[0]
 
 
 def max_dimension(poly: Polygon) -> float:
-    """Estimate the maximum width/depth of a polygon."""
-    try:
-        rect = poly.minimum_rotated_rectangle
-        coords = list(rect.exterior.coords)
-        edge1 = math.sqrt(
-            (coords[1][0] - coords[0][0]) ** 2 +
-            (coords[1][1] - coords[0][1]) ** 2
-        )
-        edge2 = math.sqrt(
-            (coords[2][0] - coords[1][0]) ** 2 +
-            (coords[2][1] - coords[1][1]) ** 2
-        )
-        return max(edge1, edge2)
-    except Exception:
-        minx, miny, maxx, maxy = poly.bounds
-        return max(maxx - minx, maxy - miny)
+    """Length of a polygon: the longer side of the smallest rotated rectangle around it."""
+    return _rotated_sides(poly)[1]
 
 
 # ─────────────────────────────────────────────
@@ -410,18 +382,79 @@ def min_polygon_internal_angle(poly: Polygon, ignore_collinear: bool = True) -> 
     return round(min(angles), 2)
 
 
-def compute_inscribed_circle_diameter(poly: Polygon, tolerance: float = 0.05) -> float:
+def _largest_circle(poly: Polygon, tolerance: float, enough: float = math.inf) -> float:
+    """Radius of the largest circle inside the polygon, at most ``tolerance`` too small.
+
+    The search of ``shapely.ops.polylabel`` (split the square that could still hold the
+    best centre) in plain arithmetic, which is many times faster for the small polygons
+    of a floor plan.  It stops as soon as the answer is known to reach, or not to reach,
+    ``enough``.  Shrinking the polygon with a negative buffer would be simpler, but GEOS
+    sometimes returns nothing although the polygon still has room.
     """
-    Compute maximum inscribed circle diameter using Shapely polylabel.
-    """
-    try:
-        if poly is None or poly.is_empty:
-            return 0.0
-        pole = polylabel(poly, tolerance=tolerance)
-        radius = poly.boundary.distance(pole)
-        return max(0.0, 2.0 * radius)
-    except Exception:
-        return min_dimension(poly)
+    rings = [list(poly.exterior.coords), *(list(ring.coords) for ring in poly.interiors)]
+    edges = []
+    for ring in rings:
+        for (ax, ay), (bx, by) in zip([c[:2] for c in ring], [c[:2] for c in ring[1:]]):
+            dx, dy = bx - ax, by - ay
+            length2 = dx * dx + dy * dy
+            if length2 > 0.0:
+                edges.append((ax, ay, by, dx, dy, length2))
+
+    def clearance(x: float, y: float) -> float:
+        """Distance to the outline; negative outside."""
+        nearest, inside = math.inf, False
+        for ax, ay, by, dx, dy, length2 in edges:
+            t = ((x - ax) * dx + (y - ay) * dy) / length2
+            t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+            ex, ey = ax + t * dx - x, ay + t * dy - y
+            distance2 = ex * ex + ey * ey
+            if distance2 < nearest:
+                nearest = distance2
+            if (ay > y) != (by > y) and x < ax + (y - ay) * dx / dy:
+                inside = not inside
+        return math.sqrt(nearest) if inside else -math.sqrt(nearest)
+
+    minx, miny, maxx, maxy = poly.bounds
+    size = min(maxx - minx, maxy - miny)
+    if size <= 0.0 or not edges:
+        return 0.0
+    half = 0.5 * size
+    best = max(0.0, clearance(0.5 * (minx + maxx), 0.5 * (miny + maxy)), clearance(poly.centroid.x, poly.centroid.y))
+    heap: List[Tuple[float, float, float, float]] = []
+
+    def add(x: float, y: float, h: float) -> None:
+        nonlocal best
+        d = clearance(x, y)
+        best = max(best, d)
+        reach = d + h * math.sqrt(2.0)           # nothing inside this square can do better
+        if reach > best + tolerance:
+            heapq.heappush(heap, (-reach, x, y, h))
+
+    for i in range(math.ceil((maxx - minx) / size)):
+        for j in range(math.ceil((maxy - miny) / size)):
+            add(minx + (2 * i + 1) * half, miny + (2 * j + 1) * half, half)
+    while heap and best < enough:
+        reach, x, y, h = heapq.heappop(heap)
+        if -reach <= best + tolerance or -reach < enough < math.inf:
+            break
+        h *= 0.5
+        for cx, cy in ((x - h, y - h), (x + h, y - h), (x - h, y + h), (x + h, y + h)):
+            add(cx, cy, h)
+    return best
+
+
+def contains_circle(poly: Polygon, diameter: float) -> bool:
+    """Whether a circle of this diameter fits inside the polygon."""
+    if poly is None or poly.is_empty:
+        return False
+    return _largest_circle(poly, 0.0005, enough=0.5 * diameter) >= 0.5 * diameter
+
+
+def compute_inscribed_circle_diameter(poly: Polygon, tolerance: float = 0.005) -> float:
+    """Diameter of the largest circle inside the polygon."""
+    if poly is None or poly.is_empty:
+        return 0.0
+    return 2.0 * _largest_circle(poly, tolerance)
 
 
 def get_polygon_edge_bearings(polygon: Polygon, tolerance_deg: float = 5.0) -> List[float]:

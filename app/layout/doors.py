@@ -23,6 +23,7 @@ from shapely.geometry import Polygon, LineString
 from ..config import (
     DEFAULT_DOOR_WIDTH_M,
     TOILET_DOOR_WIDTH_M,
+    MAX_STAIR_OPENING_M,
     PARKING_SHUTTER_WIDTH_M,
     DOOR_WALL_CLEARANCE_M,
     MIN_WALL_FOR_DOOR_M,
@@ -36,6 +37,7 @@ from ..config import (
 )
 from ..geometry.polygon_utils import polygons_share_boundary
 from ..walls.extractor import _collinear_shared_segments
+from .stairs import stair_room_fits
 
 logger = logging.getLogger(__name__)
 
@@ -257,6 +259,12 @@ def generate_doors(
                 )
                 continue
 
+            if "staircase" in (type_a.lower(), type_b.lower()):
+                # You step from the opening straight onto the stair: the flight must fit from this wall.
+                if not stair_room_fits(poly_a if type_a.lower() == "staircase" else poly_b, shared):
+                    continue
+                door_width = min(MAX_STAIR_OPENING_M, shared.length - 2 * DOOR_WALL_CLEARANCE_M)
+
             cost = classify_door_edge(type_a, type_b, has_corridor=has_corridor)
             if cost == float("inf"):
                 logger.debug(
@@ -325,9 +333,9 @@ def generate_doors(
                 ta = edge["type_a"].lower()
                 tb = edge["type_b"].lower()
 
-                # A toilet is a dead end: nobody walks through it to reach another room
+                # A toilet or a staircase is a dead end: nobody walks through it to reach another room
                 visited_type = ta if u in visited else tb
-                if visited_type in ("toilet", "bathroom"):
+                if visited_type in ("toilet", "bathroom", "staircase"):
                     continue
 
                 # Service access check: allow at most ONE parking <-> kitchen door
@@ -546,7 +554,9 @@ def generate_doors(
         mid = shared.interpolate(0.5, normalized=True)
 
         door_type = "internal"
-        if type_a == "parking" or type_b == "parking":
+        if "staircase" in (type_a.lower(), type_b.lower()):
+            door_type = "opening"
+        elif type_a == "parking" or type_b == "parking":
             door_type = "service"
 
         doors.append({

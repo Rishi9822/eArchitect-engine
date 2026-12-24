@@ -21,7 +21,7 @@ from app.layout.strategies import (
 )
 from app.optimization.candidates import generate_candidates
 from app.optimization.fingerprint import are_candidates_geometrically_identical, deduplicate_candidates
-from app.optimization.ranking import rank_candidates
+from app.optimization.ranking import LAND_USE_RANK_WEIGHT, rank_candidates
 from app.layout.circulation import build_adjacency_graph, analyze_circulation
 
 
@@ -330,4 +330,5 @@ class TestEndToEndDiversity:
         for i in range(len(cands) - 1):
             s1 = cands[i]["score"]["overall"]
             s2 = cands[i + 1]["score"]["overall"]
-            assert s1 >= s2 - 1e-6, f"Rank {i+1} score ({s1}) should be >= Rank {i+2} score ({s2})"
+            # near-equal layouts are ordered by how much of the plot they use
+            assert s1 >= s2 - LAND_USE_RANK_WEIGHT, f"Rank {i+1} score ({s1}) should be >= Rank {i+2} score ({s2})"

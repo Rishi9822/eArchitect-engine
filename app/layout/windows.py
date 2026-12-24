@@ -201,6 +201,13 @@ def generate_windows(
             sill_height = 0.3 if window_height >= 1.8 else (0.6 if window_height > 1.4 else DEFAULT_SILL_HEIGHT_M)
             window_width = defaults.default_window_width_m
             max_windows = 6
+        elif room_type == "staircase":
+            window_width = defaults.default_window_width_m
+            window_height = 1.2
+            window_type = "standard"
+            sill_height = defaults.window_sill_height_m
+            max_windows = 1
+            needed_area = 0.0
         elif room_type in ("store", "utility", "parking", "pooja", "verandah"):
             continue
         else:

@@ -24,6 +24,7 @@ from ..config import (
     PARKING_FIXED_WIDTH_M,
     PARKING_FIXED_LENGTH_M,
     PARKING_FIXED_AREA_SQM,
+    MIN_PARKING_SHUTTER_WIDTH_M,
     PARKING_SHUTTER_WIDTH_M,
     SQ_M_TO_SQ_FT,
     ZONE_MAP,
@@ -145,7 +146,8 @@ def generate_parking_shutter_door(
     door_id: str = "D_shutter",
 ) -> Optional[dict]:
     """
-    Generate an exterior shutter door (>= 2.4m) on the parking room's road-facing exterior wall.
+    Generate an exterior shutter door on the parking room's road-facing exterior wall:
+    2.4 m wide, or as wide as a narrower bay allows (never under 2.1 m).
     """
     road_boundary = _road_side_boundary(inner_polygon, road_side, facing)
     road_buf = road_boundary.buffer(0.05) if (road_boundary is not None and not road_boundary.is_empty) else inner_polygon.boundary.buffer(0.05)
@@ -178,11 +180,14 @@ def generate_parking_shutter_door(
     if best_seg is None:
         return None
 
+    # 0.30 m of wall on both sides (plus a rounding margin); a bay a little under 3 m gets a narrower shutter
+    fitting = math.floor((best_len - 2 * 0.31) * 100.0) / 100.0
+    width = min(PARKING_SHUTTER_WIDTH_M, max(MIN_PARKING_SHUTTER_WIDTH_M, fitting))
     mid = best_seg.interpolate(0.5, normalized=True)
     return {
         "id": door_id,
         "type": "shutter",
-        "width": PARKING_SHUTTER_WIDTH_M,
+        "width": width,
         "position": {"x": round(mid.x, 4), "y": round(mid.y, 4)},
         "wall_id": None,
         "from_room": room_id,

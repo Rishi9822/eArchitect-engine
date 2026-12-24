@@ -51,6 +51,7 @@ ENTRANCE_INELIGIBLE_TYPES = frozenset({
     "utility",
     "dressing",
     "study",
+    "staircase",
 })
 
 
@@ -124,13 +125,18 @@ def _road_side_boundary(
         outward_bearing = math.degrees(math.atan2(outward_n[0], outward_n[1])) % 360
         deviation = _angle_between(outward_bearing, center)
         if deviation <= ROAD_EDGE_TOLERANCE_DEG:
-            scored.append((deviation, seg_len, edge))
+            scored.append((deviation, seg_len, edge, outward_bearing))
 
     if not scored:
         return None
 
-    best = min(dev for dev, _, _ in scored)
-    focused = [item for item in scored if item[0] <= best + ROAD_EDGE_FOCUS_DEG]
+    best, _, _, best_bearing = min(scored, key=lambda item: item[0])
+    # On a house standing at an angle, the side wall can face the road almost as
+    # squarely as the front: at such a right-angled corner only the front counts.
+    focused = [
+        item for item in scored
+        if item[0] <= best + ROAD_EDGE_FOCUS_DEG and abs(_angle_between(item[3], best_bearing) - 90.0) > 5.0
+    ]
     chosen = focused if sum(item[1] for item in focused) >= MIN_FOCUSED_ROAD_LENGTH_M else scored
     return linemerge([item[2] for item in chosen])
 

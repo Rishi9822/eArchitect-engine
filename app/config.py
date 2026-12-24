@@ -160,6 +160,7 @@ ZONE_MAP: Dict[str, str] = {
     "pooja": "public",
     "passage": "public",
     "corridor": "public",
+    "staircase": "public",
     "bedroom": "private",
     "master_bedroom": "private",
     "study": "private",
@@ -205,13 +206,14 @@ ROOM_PROGRAM_SPECS: Dict[str, Dict[str, float]] = {
     "pooja": {"min": 2.0, "preferred_min": 2.5, "preferred_max": 3.0, "max": 5.0, "min_width": 1.1, "max_aspect": 2.5},
     "verandah": {"min": 1.5, "preferred_min": 3.0, "preferred_max": 15.0, "max": 25.0, "min_width": 1.0, "max_aspect": 8.0},
     "study": {"min": 8.0, "preferred_min": 9.0, "preferred_max": 12.0, "max": 16.0, "min_width": 2.4, "max_aspect": 2.5},
+    "staircase": {"min": 5.8, "preferred_min": 6.5, "preferred_max": 8.0, "max": 12.0, "min_width": 2.0, "max_aspect": 3.5},
 }
 
 # ── Room-size preference ─────────────────────────────────────────────
 # "generous" lets habitable and service rooms grow towards (and past) the
 # standard maximum so that a house can use more of a large plot.  Toilets,
 # parking, passages and the pooja room keep their standard sizes.
-SPACIOUSNESS_FACTORS: Dict[str, float] = {"standard": 1.0, "generous": 1.3}
+SPACIOUSNESS_FACTORS: Dict[str, float] = {"standard": 1.0, "generous": 1.3, "fill": 1.6}
 ENLARGEABLE_ROOM_TYPES = frozenset({
     "living", "dining", "kitchen", "bedroom", "master_bedroom", "study",
     "utility", "store", "foyer",
@@ -223,6 +225,30 @@ def size_factor(room_type: str, spaciousness: Optional[str] = None) -> float:
     if room_type.lower() not in ENLARGEABLE_ROOM_TYPES:
         return 1.0
     return SPACIOUSNESS_FACTORS.get(spaciousness or "standard", 1.0)
+
+
+# "auto" room sizes: go generous when even the bigger house (rooms at their preferred
+# generous size, plus circulation and a car bay) covers at most this share of the land.
+# "fill" is what "auto" means to the plot-filling planner: rooms may grow until the plot is used.
+AUTO_GENEROUS_MAX_COVERAGE: float = 0.55
+CIRCULATION_FACTOR: float = 1.2
+
+
+def resolve_spaciousness(
+    spaciousness: Optional[str], room_types: List[str], buildable_area_sqm: float, parking: bool = False,
+) -> str:
+    """The room-size preference to plan with: turns "auto" into "standard" or "generous"."""
+    if spaciousness != "auto":
+        return spaciousness or "standard"
+    house = 0.0
+    for rtype in room_types:
+        spec = ROOM_PROGRAM_SPECS.get(rtype.lower())
+        if spec:
+            house += 0.5 * (spec["preferred_min"] + spec["preferred_max"]) * size_factor(rtype, "generous")
+    house *= CIRCULATION_FACTOR
+    if parking:
+        house += PARKING_FIXED_WIDTH_M * PARKING_FIXED_LENGTH_M
+    return "generous" if house <= AUTO_GENEROUS_MAX_COVERAGE * buildable_area_sqm else "standard"
 
 
 def scaled_program_specs(spaciousness: Optional[str] = None) -> Dict[str, Dict[str, float]]:
@@ -256,6 +282,7 @@ ROOM_AREA_CAPS_SQM: Dict[str, Tuple[float, float]] = {
     "pooja": (2.0, 5.0),
     "verandah": (1.5, 25.0),
     "balcony": (3.0, 10.0),
+    "staircase": (5.8, 12.0),
 }
 
 # ─────────────────────────────────────────────
@@ -336,6 +363,14 @@ ROOM_TYPE_DEFAULTS: Dict[str, RoomTypeDefaults] = {
         requires_exterior_wall=True, requires_natural_light=True,
         requires_ventilation=True,
     ),
+    "staircase": RoomTypeDefaults(
+        min_area_sqft=63, min_width_ft=6.5, min_length_ft=9,
+        preferred_aspect_ratio=2.0, max_aspect_ratio=3.5,
+        requires_exterior_wall=False, requires_natural_light=False,
+        requires_ventilation=False,
+        default_door_width_m=0.9, default_window_width_m=0.9,
+        window_sill_height_m=1.5,
+    ),
     "store": RoomTypeDefaults(
         min_area_sqft=30, min_width_ft=4, min_length_ft=5,
         preferred_aspect_ratio=3.0, max_aspect_ratio=4.0,
@@ -376,7 +411,9 @@ MAIN_ENTRANCE_WIDTH_M: float = 1.2
 MAX_MAIN_ENTRANCE_WIDTH_M: float = 2.4     # a double-leaf door; wider requests are clamped
 DEFAULT_DOOR_WIDTH_M: float = 0.9
 TOILET_DOOR_WIDTH_M: float = 0.75
+MAX_STAIR_OPENING_M: float = 1.5             # the staircase has an open, leafless entry as wide as the wall allows
 PARKING_SHUTTER_WIDTH_M: float = 2.4
+MIN_PARKING_SHUTTER_WIDTH_M: float = 2.1     # narrowest a car drives through; used in slightly narrower bays
 DOOR_WALL_CLEARANCE_M: float = 0.30          # clearance: wall >= door_width + 0.30m
 MIN_WALL_FOR_DOOR_M: float = 1.05            # minimum wall length to place any door (toilet 0.75 + 0.30)
 MAX_CONVENIENCE_DOORS: int = 2               # at most 2 extra convenience doors beyond MST
@@ -400,6 +437,13 @@ DOOR_ADJACENCY_FORBIDDEN: Set[Tuple[str, str]] = {
     ("master_bedroom", "kitchen"),
     ("parking", "bathroom"),
     ("parking", "master_bedroom"),
+    # The way to the roof is shared by the whole house: never through a private or wet room
+    ("staircase", "bedroom"),
+    ("staircase", "master_bedroom"),
+    ("staircase", "toilet"),
+    ("staircase", "bathroom"),
+    ("staircase", "kitchen"),
+    ("staircase", "parking"),
 }
 
 # PREFERRED (cost = 1)
@@ -418,6 +462,7 @@ DOOR_ADJACENCY_PREFERRED: Set[Tuple[str, str]] = {
     ("corridor", "living"),
     ("foyer", "living"),
     ("foyer", "corridor"),
+    ("staircase", "corridor"),
 }
 
 # ACCEPTABLE (cost = 3)
@@ -431,6 +476,8 @@ DOOR_ADJACENCY_ACCEPTABLE: Set[Tuple[str, str]] = {
     ("parking", "kitchen"),         # service access — allow at most ONE such door
     ("foyer", "dining"),
     ("foyer", "kitchen"),
+    ("staircase", "living"),
+    ("staircase", "foyer"),
 }
 
 # DISCOURAGED (cost = 8)
@@ -527,6 +574,7 @@ ADJACENCY_RELATIONS: List[AdjacencyRelation] = [
     AdjacencyRelation("master_bedroom", "corridor", "preferred", 1.0),
     AdjacencyRelation("toilet", "corridor", "preferred", 1.0),
     AdjacencyRelation("bathroom", "corridor", "preferred", 1.0),
+    AdjacencyRelation("staircase", "corridor", "preferred", 1.0),
     # ── avoid: noise, smell, privacy, hygiene ─────────────────────────
     AdjacencyRelation("kitchen", "toilet", "avoid", 2.0),
     AdjacencyRelation("kitchen", "bathroom", "avoid", 2.0),
@@ -581,9 +629,16 @@ DEAD_SPACE_PENALTIES: Dict[str, float] = {
 
 DEFAULT_CANDIDATE_COUNT: int = 1
 MAX_CANDIDATE_COUNT: int = 12
-INTERNAL_CANDIDATE_COUNT: int = 19         # Generate more internally, return top N
+INTERNAL_CANDIDATE_COUNT: int = 29         # Generate more internally, return top N
 
 STRATEGY_VARIATIONS: Dict[str, List[str]] = {
+    # the main planner: divides the whole irregular plot into rooms
+    "plot_bsp": [
+        "fill_rows", "fill_rows_hub", "fill_cols", "fill_spine_hub",
+        "fill_rows_mirror", "fill_rows_hub_mirror", "fill_cols_mirror", "fill_spine_hub_mirror",
+        "fill_deep", "fill_deep_mirror",       # narrow plots only
+    ],
+    # backup: a rectangular house inside the plot
     "architect": [
         "rows_public_front", "cols_central_passage", "spine_hub",
         "rows_living_hub", "rows_public_front_mirror", "cols_central_passage_mirror",

@@ -30,6 +30,10 @@ def dispatch_strategy(
     road_side: str = "front",
     entrance_width: float = 1.2,
     time_budget_s: Optional[float] = None,
+    spaciousness: str = "standard",
+    with_bay: bool = True,
+    effort: float = 1.0,
+    vastu: bool = False,
 ) -> Dict:
     """
     Dispatch to the appropriate strategy generator with the specified variation.
@@ -43,6 +47,7 @@ def dispatch_strategy(
     """
     from . import (
         architect,
+        plot_bsp,
         open_plan,
         central_corridor,
         side_corridor,
@@ -50,6 +55,13 @@ def dispatch_strategy(
         service_core,
         compact,
     )
+
+    if strategy == "plot_bsp":
+        return plot_bsp.generate(
+            inner_polygon, specs, rng, facing=facing, variation=variation or "fill_rows",
+            road_side=road_side, entrance_width=entrance_width, spaciousness=spaciousness,
+            with_bay=with_bay, effort=effort, vastu=vastu,
+        )
 
     strategy_map = {
         "architect": architect.generate,

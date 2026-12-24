@@ -27,9 +27,9 @@ import math
 import random
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-from shapely.geometry import LineString, MultiPolygon, Polygon, box
+from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
@@ -42,6 +42,7 @@ from ...geometry.normalization import ensure_valid
 from ..adjacency_rules import evaluate_adjacency
 from ..bsp import BSPNode, RoomSpec
 from ..frame import horizontal_intervals, road_frame, to_uv, to_xy
+from ..stairs import MIN_STAIR_OPENING_WALL_M, STAIR_ROOM_LENGTH_M, STAIR_ROOM_WIDTH_M
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,7 @@ MIN_BLOCK_OVERLAP_M = 2.5          # stacked blocks must share a wall this long
 MIN_DOOR_WALL_M = 1.5              # 0.9 m door + 2 x 0.3 m clearance
 MIN_TOILET_DOOR_WALL_M = 1.36             # 0.75 m door + 2 x 0.3 m, plus rounding margin
 TOILET_MAX_AREA_M2 = 4.0           # audit limit for a common toilet
+ROOM_AREA_TOLERANCE_M2 = 0.04      # just inside the audit's 0.05
 MIN_ENTRANCE_FRONTAGE_M = 1.9
 ENTRANCE_CLEARANCE_M = 0.7         # door-to-corner clearance, both ends together
 TOP_SIZES_PER_BLOCK = 40
@@ -76,16 +78,33 @@ PARKING_ADJACENT_M = 0.3
 FRONT_PARKING_PENALTY = 1.0
 # Score per unit of missing architectural adjacency (see config.ADJACENCY_RELATIONS).
 ADJACENCY_PLAN_WEIGHT = 2.0
+# Daylight: glazed area a living room needs, and what one outside wall can offer
+# (see layout/windows.py: windows up to 2.1 m high and 60% of the wall, 0.3 m clearances).
+MIN_GLAZING_RATIO = 0.125          # audit asks 0.12
+MAX_WINDOW_HEIGHT_M = 2.1
+MAX_WINDOW_WALL_SHARE = 0.6
+OPENING_CLEARANCE_M = 0.3
+MIN_WINDOW_M = 0.6
+ENTRANCE_INSET_M = 0.2             # the front door stands this much further in from the corner
 MAX_PASSAGE_LENGTH_M = 26.0
 MAX_BLOCK_DEPTH_M = 30.0
 MIN_BLOCK_DEPTH_M = 3.0
 POSITIONS_PER_STEP = 8
 SEARCH_BUDGET_S = 2.0
+# The search is limited by the work it does, not by the clock, so the same request
+# always gives the same plan.  One unit is about a microsecond on a 2024 laptop;
+# the clock only stops a search that runs CLOCK_SAFETY_FACTOR times over.
+WORK_PER_SECOND = 1_000_000
+WORK_EVALUATE = 130
+WORK_PLACE = 6
+WORK_CHECK = 250
+CLOCK_SAFETY_FACTOR = 4.0
 FRONT_SET_BACK_M = 6.0             # first try houses that stand near the road
 SPINE_WIDTH_M = 1.6                # hall between the two bedroom columns
 MIN_SPINE_BLOCK_WIDTH_M = 7.6
 MIN_BEDROOMS_FOR_SPINE = 3
 MAX_SPINE_ARRANGEMENTS = 3
+MAX_COLS_ARRANGEMENTS = 3          # per way of grouping the private rooms
 SPINE_COLUMN_BIASES = (1.0, 0.8, 1.25)   # relative width given to the left column
 
 HABITABLE = frozenset({"living", "dining", "bedroom", "master_bedroom", "study"})
@@ -98,12 +117,14 @@ _MIN_DIM: Dict[str, float] = {
     "study": 2.5, "kitchen": 2.05, "toilet": 1.25, "bathroom": 1.25,
     "foyer": 1.9, "lobby": 1.9, "passage": 1.0, "parking": 2.5, "pooja": 1.15,
     "utility": 1.25, "store": 0.95, "verandah": 1.05,
+    "staircase": STAIR_ROOM_WIDTH_M,
 }
 _MAX_AR: Dict[str, float] = {
     "living": 2.45, "dining": 2.45, "bedroom": 2.45, "master_bedroom": 2.45,
     "study": 2.45, "kitchen": 3.0, "toilet": 3.4, "bathroom": 3.4,
     "foyer": 3.0, "lobby": 3.0, "passage": 25.0, "parking": 3.0, "pooja": 2.5,
     "utility": 3.4, "store": 3.4, "verandah": 8.0,
+    "staircase": 3.0,
 }
 # Minimum length (m) of exterior wall each room type needs for light / air.
 _MIN_EXTERIOR: Dict[str, float] = {
@@ -251,11 +272,14 @@ class _Program:
     pub_extra: List[RoomSpec] = field(default_factory=list)
     priv_extra: List[RoomSpec] = field(default_factory=list)
     entrance_frontage: float = MIN_ENTRANCE_FRONTAGE_M   # road-side wall the entrance room must show
+    entrance_width: float = 1.2
     # the kitchen must share a door-wide wall with the dining room; only the spine
     # layout with the living room between dining and kitchen gives that up
     strict_kitchen: bool = True
     # the car bay shares a door-wide wall with the living room (drive in, step into the living room)
     bay_on_living: bool = False
+    # compass directions of the plan's own u and v axes when Vastu counts (plot-filling planner)
+    vastu_axes: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
 
     @classmethod
     def from_specs(cls, specs: Sequence[RoomSpec]) -> "_Program":
@@ -278,13 +302,17 @@ class _Program:
                 prog.foyer.append(spec)
             elif t == "parking":
                 prog.parking.append(spec)
-            elif spec.zone == "private":
+            elif spec.zone == "private" or t == "staircase":      # off the passage, like the bedrooms
                 prog.priv_extra.append(spec)
             else:
                 prog.pub_extra.append(spec)
         # master bedroom first so it gets the first attached toilet
         prog.beds.sort(key=lambda s: (s.type != "master_bedroom",))
         return prog
+
+    @property
+    def stairs(self) -> List[RoomSpec]:
+        return [s for s in self.priv_extra if s.type == "staircase"]
 
     def attachments(self) -> Dict[str, str]:
         """toilet id -> bedroom id for toilets attached to a bedroom.
@@ -356,12 +384,14 @@ class _Program:
 _Row = Tuple[str, List[RoomSpec]]       # ("single" | "pair" | "side", specs)
 
 
-def _spine_units(prog: _Program, stack: bool) -> Optional[List[List[_Row]]]:
+def _spine_units(prog: _Program, stack: bool, narrow: bool = False) -> Optional[List[List[_Row]]]:
     """Private rooms grouped into column units, or ``None`` if not buildable.
 
     A bedroom with an attached toilet is a unit: either a bedroom row followed
     by a side-by-side toilet pair (common toilet on the hall), or - for a lone
-    attached toilet - one row with the toilet on the outer wall.
+    attached toilet - one row with the toilet on the outer wall.  A ``narrow``
+    column cannot hold that row: there the toilet lies across the column,
+    behind its bedroom.
     """
     units: List[List[_Row]] = []
     lone_common: List[RoomSpec] = []
@@ -379,7 +409,9 @@ def _spine_units(prog: _Program, stack: bool) -> Optional[List[List[_Row]]]:
                 units.append([("single", [head]), ("pair", list(nxt))])
                 i += 2
             elif attached:
-                units.append([("side", [head, nxt[0]])])
+                units.append(
+                    [("single", [head]), ("single", [nxt[0]])] if narrow else [("side", [head, nxt[0]])]
+                )
                 i += 2
             else:
                 units.append([("single", [head])])
@@ -403,7 +435,13 @@ def _unit_area(unit: List[_Row]) -> float:
 
 def _spine_arrangements(prog: _Program, stack: bool) -> List[Tuple[List[List[_Row]], List[List[_Row]]]]:
     """Balanced ways to split the units over the left and right column."""
-    units = _spine_units(prog, stack)
+    wide = _split_units(_spine_units(prog, stack))
+    if not any(u[0][0] == "side" for left, right in wide for u in (*left, *right)):
+        return wide
+    return wide + _split_units(_spine_units(prog, stack, narrow=True))
+
+
+def _split_units(units: Optional[List[List[_Row]]]) -> List[Tuple[List[List[_Row]], List[List[_Row]]]]:
     if not units or len(units) < 2 or len(units) > 10:
         return []
     scored = []
@@ -418,6 +456,31 @@ def _spine_arrangements(prog: _Program, stack: bool) -> List[Tuple[List[List[_Ro
         scored.append((diff, mask, left, right))
     scored.sort(key=lambda item: (item[0], item[1]))
     return [(left, right) for _, _, left, right in scored[:MAX_SPINE_ARRANGEMENTS]]
+
+
+def _cols_arrangements(prog: _Program, stack: bool) -> List[Tuple[List[List[_Row]], List[_Row]]]:
+    """(private column, bedroom unit behind the kitchen) options for the "cols" template.
+
+    With every bedroom in one column that column is far longer than the public
+    one, and a long house with a long passage results.  Moving a bedroom to the
+    rear of the public column gives rooms on both sides of a short passage.
+    """
+    public_area = sum(s.min_area_sqm for s in prog.public_sequence())
+    out: List[Tuple[List[List[_Row]], List[_Row]]] = []
+    for narrow in (False, True):
+        units = _spine_units(prog, stack, narrow)
+        if not units or (narrow and units == _spine_units(prog, stack)):
+            continue
+        scored = []
+        for i, moved in enumerate(units):
+            rest = [u for j, u in enumerate(units) if j != i]
+            if moved[0][1][0].type not in BEDROOMS or not rest or sum(u[0][0] == "side" for u in rest) > 1:
+                continue
+            diff = abs(sum(map(_unit_area, rest)) - public_area - _unit_area(moved))
+            scored.append((diff, i, rest, moved))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        out.extend((rest, moved) for _, _, rest, moved in scored[:MAX_COLS_ARRANGEMENTS])
+    return out
 
 
 def _spine_column(units: List[List[_Row]], comfort: float, passage_on_right: bool) -> Node:
@@ -447,6 +510,7 @@ class _Block:
     depth_for: Callable[[float, float], float]     # (width, room_area) -> depth
     min_width: float = 3.0
     common_toilets: frozenset = frozenset()     # toilets that open onto the passage: they need a door-wide frontage
+    sizings: Optional[List[Tuple[float, float, float, Dict[str, Rect]]]] = None    # every sizing that works, best first
 
     @property
     def rooms(self) -> List[Leaf]:
@@ -542,7 +606,12 @@ def _build_blocks_raw(
 
     if template == "cols" and pub_leaves and cells:
         # toilets pair side by side; common toilet next to the passage
-        priv_nodes = [_cell_node(c, comfort, "u", reverse=mirror) for c in cells]
+        if arrangement == 0:
+            priv_nodes = [_cell_node(c, comfort, "u", reverse=mirror) for c in cells]
+        else:
+            rest, moved = _cols_arrangements(prog, stack)[arrangement - 1]
+            priv_nodes = [_spine_column(rest, comfort, passage_on_right=mirror)]
+            pub_leaves = [*pub_leaves, _spine_column([moved], comfort, passage_on_right=not mirror)]
         left, right = (priv_nodes, pub_leaves) if mirror else (pub_leaves, priv_nodes)
         tree = Split("u", [Split("v", left), _passage_leaf("u"), Split("v", right)])
         return [_Block(
@@ -683,16 +752,16 @@ def _evaluate_block(
     else:
         return None
 
+    # Re-weighting, and columns of a fixed relative width, move areas away from the
+    # allocated ones: every room must still be within its allowed (audited) range.
+    for rid, leaf in room_leaves.items():
+        r = rects[rid]
+        area = (r[2] - r[0]) * (r[3] - r[1])
+        ceiling = TOILET_MAX_AREA_M2 if leaf.spec.type in TOILETS else leaf.hi
+        floor = max(leaf.lo * 0.97, ROOM_PROGRAM_SPECS.get(leaf.spec.type, {}).get("min", 0.0) - ROOM_AREA_TOLERANCE_M2)
+        if area < floor or area > ceiling + ROOM_AREA_TOLERANCE_M2:
+            return None
     if attempt > 0:
-        # re-weighted: every room must still be within its allowed area range
-        for rid, leaf in room_leaves.items():
-            r = rects[rid]
-            area = (r[2] - r[0]) * (r[3] - r[1])
-            ceiling = leaf.hi * 1.03
-            if leaf.spec.type in TOILETS:
-                ceiling = min(ceiling, TOILET_MAX_AREA_M2)    # the audit's hard limit for a toilet
-            if area < leaf.lo * 0.97 or area > ceiling:
-                return None
         areas = {rid: (rects[rid][2] - rects[rid][0]) * (rects[rid][3] - rects[rid][1]) for rid in room_leaves}
 
     n_rooms = max(1, len(room_leaves))
@@ -700,16 +769,10 @@ def _evaluate_block(
     return penalty, rects, areas
 
 
-def _candidate_sizes(
-    block: _Block, max_width: float = 18.0, max_depth: float = 20.0,
-    fits: Optional[Callable[[float, float], bool]] = None,
+def _all_sizings(
+    block: _Block, max_width: float, max_depth: float,
 ) -> List[Tuple[float, float, float, Dict[str, Rect]]]:
-    """Best (penalty, width, depth, rects) options that the plot can hold.
-
-    ``fits`` drops sizes the plot cannot hold *before* the list is truncated,
-    so on an irregular plot the options that do fit are not crowded out by
-    better-looking ones that do not.
-    """
+    """Every (penalty, width, depth, rects) of ``block`` whose rooms are well shaped, best first."""
     rooms = block.rooms
     lo = sum(r.lo for r in rooms)
     pref = sum(r.pref for r in rooms)
@@ -735,6 +798,22 @@ def _candidate_sizes(
             if result is not None:
                 scored.append((result[0], width, depth, result[1]))
     scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return scored
+
+
+def _candidate_sizes(
+    block: _Block, max_width: float = 18.0, max_depth: float = 20.0,
+    fits: Optional[Callable[[float, float], bool]] = None,
+) -> List[Tuple[float, float, float, Dict[str, Rect]]]:
+    """Best (penalty, width, depth, rects) options that the plot can hold.
+
+    ``fits`` drops sizes the plot cannot hold *before* the list is truncated,
+    so on an irregular plot the options that do fit are not crowded out by
+    better-looking ones that do not.
+    """
+    if block.sizings is None:       # a block belongs to one plot: its size limits never change
+        block.sizings = _all_sizings(block, max_width, max_depth)
+    scored = block.sizings
     check = (lambda item: True) if fits is None else (lambda item: fits(item[1], item[2]))
     # Keep the shallowest options as well as the best-looking ones: on a shallow
     # plot only those can be stacked into the available depth.  The (costly)
@@ -748,12 +827,16 @@ def _candidate_sizes(
         else:
             rest.append(item)
     shallow: List[Tuple[float, float, float, Dict[str, Rect]]] = []
+    by_width: Dict[float, Tuple[float, float, float, Dict[str, Rect]]] = {}
     for item in sorted(rest, key=lambda it: (it[2], it[0])):
-        if len(shallow) >= n_shallow:
-            break
-        if check(item):
-            shallow.append(item)
-    return best + shallow
+        # the widest houses are the shallowest, but leave no room for a car
+        # beside them: keep the shallowest option of every other width too
+        if item[1] in by_width:
+            if len(shallow) < n_shallow and check(item):
+                shallow.append(item)
+        elif check(item):
+            by_width[item[1]] = item
+    return best + shallow + list(by_width.values())
 
 
 # ─────────────────────────────────────────────
@@ -761,7 +844,8 @@ def _candidate_sizes(
 # ─────────────────────────────────────────────
 
 def _snap_rect(r: Rect) -> Rect:
-    return tuple(round(x, SNAP_DECIMALS) for x in r)  # type: ignore[return-value]
+    # written out: this runs up to a million times per request
+    return (round(r[0], SNAP_DECIMALS), round(r[1], SNAP_DECIMALS), round(r[2], SNAP_DECIMALS), round(r[3], SNAP_DECIMALS))
 
 
 def _intersect_intervals(
@@ -781,7 +865,12 @@ def _rects_overlap(a: Rect, b: Rect) -> bool:
 
 
 class _Fitter:
-    """Positions rectangles inside the plot polygon (in the u-v frame)."""
+    """Positions rectangles inside the plot polygon (in the u-v frame).
+
+    The plot never changes, so everything derived from it (free spans per depth
+    band, positions, placements) is cached: the search asks the same questions
+    for hundreds of block sizes and for each side of the car bay.
+    """
 
     def __init__(self, poly: Polygon):
         self.poly = poly
@@ -790,6 +879,14 @@ class _Fitter:
         self._cache: Dict[float, List[Tuple[float, float]]] = {}
         self._fits: Dict[Tuple[float, float, Optional[float]], bool] = {}
         self._vertex_vs = sorted({c[1] for c in poly.exterior.coords})
+        self.work = 0                  # effort spent so far, see WORK_PER_SECOND
+        self.blocks: Dict[Tuple[bool, int], Tuple[List["_Block"], bool]] = {}   # block layouts, see _search
+        self._bands: Dict[Tuple[float, float], List[Tuple[float, float]]] = {}
+        self._positions: Dict[Tuple[float, float, float], List[float]] = {}
+        self._fit_results: Dict[Tuple[Tuple[Tuple[float, float], ...], Optional[str]], Optional[Tuple[List[Rect], Optional[Rect]]]] = {}
+        # house placements of the block sizes being tried now, by porch depth
+        self._placement_sizes: Optional[Tuple[Tuple[float, float], ...]] = None
+        self._placements: Dict[float, Tuple[List[Tuple[float, List[Rect]]], Iterator[Tuple[float, List[Rect]]]]] = {}
 
     def _intervals(self, v: float) -> List[Tuple[float, float]]:
         key = round(v, 4)
@@ -805,15 +902,28 @@ class _Fitter:
         every plot vertex level in between.
         """
         u0, v0, u1, v1 = rect
-        eps = 2.0 * 10.0 ** -SNAP_DECIMALS   # rects are mm-snapped; probe just inside them
-        levels = [v0 + eps, v1 - eps]
-        for v in self._vertex_vs:
-            if v0 + eps < v < v1 - eps:
-                levels.extend((v - eps, v + eps))
-        for v in levels:
-            if not any(a <= u0 + 2e-3 and b >= u1 - 2e-3 for a, b in self._intervals(v)):
-                return False
-        return True
+        for a, b in self._band(v0, v1):
+            if a <= u0 + 2e-3 and b >= u1 - 2e-3:
+                return True
+        return False
+
+    def _band(self, v0: float, v1: float) -> List[Tuple[float, float]]:
+        """Spans of u that are inside the plot over the whole depth band v0..v1."""
+        key = (v0, v1)
+        spans = self._bands.get(key)
+        if spans is None:
+            eps = 2.0 * 10.0 ** -SNAP_DECIMALS   # rects are mm-snapped; probe just inside them
+            levels = [v0 + eps, v1 - eps]
+            for v in self._vertex_vs:
+                if v0 + eps < v < v1 - eps:
+                    levels.extend((v - eps, v + eps))
+            spans = self._intervals(levels[0])
+            for v in levels[1:]:
+                if not spans:
+                    break
+                spans = _intersect_intervals(spans, self._intervals(v))
+            self._bands[key] = spans
+        return spans
 
     def on_road(self, rect: Rect) -> bool:
         """True when the rectangle's road-side (low-v) edge lies on the plot boundary,
@@ -847,6 +957,13 @@ class _Fitter:
         return self._fits[key]
 
     def u_positions(self, v0: float, v1: float, width: float) -> List[float]:
+        """Left edges for a ``width`` wide rectangle over v0..v1, most central first."""
+        key = (v0, v1, width)
+        if key not in self._positions:
+            self._positions[key] = self._find_u_positions(v0, v1, width)
+        return self._positions[key]
+
+    def _find_u_positions(self, v0: float, v1: float, width: float) -> List[float]:
         samples = {v0 + 1e-3, v1 - 1e-3, 0.5 * (v0 + v1)}
         samples.update(v for v in self._vertex_vs if v0 + 1e-3 < v < v1 - 1e-3)
         spans: Optional[List[Tuple[float, float]]] = None
@@ -889,8 +1006,55 @@ class _Fitter:
         self, sizes: Sequence[Tuple[float, float]], park_mode: Optional[str],
     ) -> Optional[Tuple[List[Rect], Optional[Rect]]]:
         """Return placed block rectangles (+ parking rectangle) or ``None``."""
-        w0, d0 = sizes[0]
+        key = (tuple(sizes), park_mode)
+        if key not in self._fit_results:
+            self._fit_results[key] = self._find_fit(key[0], park_mode)
+        return self._fit_results[key]
+
+    def _find_fit(
+        self, sizes: Tuple[Tuple[float, float], ...], park_mode: Optional[str],
+    ) -> Optional[Tuple[List[Rect], Optional[Rect]]]:
         porch = PARKING_FIXED_LENGTH_M if park_mode and park_mode.startswith("front") else 0.0
+        for front_v, placed in self._house_placements(sizes, porch):
+            if not park_mode:
+                return placed, None
+            park = self._parking_rect(placed[0], park_mode, front_v)
+            if self.covers(park) and self.on_road(park) and not any(_rects_overlap(park, r) for r in placed):
+                return placed, park
+        return None
+
+    def _house_placements(
+        self, sizes: Tuple[Tuple[float, float], ...], porch: float,
+    ) -> Iterator[Tuple[float, List[Rect]]]:
+        """Placements of the house blocks, best first; found once and shared by the car-bay modes."""
+        if self._placement_sizes != sizes:
+            self._placement_sizes, self._placements = sizes, {}
+        if porch not in self._placements:
+            self._placements[porch] = ([], self._find_placements(sizes, porch))
+        known, source = self._placements[porch]
+        i = 0
+        while True:
+            if i == len(known):
+                following = next(source, None)
+                if following is None:
+                    return
+                known.append(following)
+            yield known[i]
+            i += 1
+
+    def _depths_hold(self, v: float, sizes: Tuple[Tuple[float, float], ...]) -> bool:
+        """Cheap necessary test: at every block's depth the plot is wide enough for it."""
+        for width, depth in sizes:
+            v0, v1 = round(v, SNAP_DECIMALS), round(v + depth, SNAP_DECIMALS)
+            if not any(b - a >= width - 5e-3 for a, b in self._band(v0, v1)):
+                return False
+            v = v1
+        return True
+
+    def _find_placements(
+        self, sizes: Tuple[Tuple[float, float], ...], porch: float,
+    ) -> Iterator[Tuple[float, List[Rect]]]:
+        w0, d0 = sizes[0]
         v_limit = self.poly.bounds[3] - sum(d for _, d in sizes) - porch
         scan = [self.v_min + i * FRONT_SCAN_STEP_M for i in range(FRONT_SCAN_MAX_STEPS + 1)]
         far = scan[-1] + FAR_SCAN_STEP_M     # plots whose usable part starts well behind the road line
@@ -901,7 +1065,11 @@ class _Fitter:
         scan = sorted(set(scan) | {round(v, SNAP_DECIMALS) for v in self._vertex_vs if self.v_min <= v <= v_limit + 1e-9})
         for front_v in scan:
             house_v = front_v + porch
+            self.work += WORK_PLACE
+            if not self._depths_hold(house_v, sizes):
+                continue
             for u0 in self.u_positions(house_v, house_v + d0, w0):
+                self.work += WORK_PLACE * len(sizes)
                 first = _snap_rect((u0, house_v, u0 + w0, house_v + d0))
                 if not self.covers(first):
                     continue
@@ -921,16 +1089,7 @@ class _Fitter:
                         break
                     placed.append(choice)
                 else:
-                    park: Optional[Rect] = None
-                    if park_mode:
-                        park = self._parking_rect(first, park_mode, front_v)
-                        if (
-                            not self.covers(park) or not self.on_road(park)
-                            or any(_rects_overlap(park, r) for r in placed)
-                        ):
-                            continue
-                    return placed, park
-        return None
+                    yield front_v, placed
 
 
 # ─────────────────────────────────────────────
@@ -947,6 +1106,37 @@ def _shared_length(a: Rect, b: Rect) -> float:
     return 0.0
 
 
+def _stair_fits_rect(stair: Optional[Rect], host: Optional[Rect]) -> bool:
+    """A stair fits the rectangle when you step onto it from ``host``."""
+    if stair is None or host is None or _shared_length(stair, host) < MIN_STAIR_OPENING_WALL_M:
+        return False
+    across, deep = stair[3] - stair[1], stair[2] - stair[0]
+    if abs(stair[3] - host[1]) < 1e-6 or abs(host[3] - stair[1]) < 1e-6:
+        across, deep = deep, across
+    return across >= STAIR_ROOM_WIDTH_M - 1e-6 and deep >= STAIR_ROOM_LENGTH_M - 1e-6
+
+
+class _Budget:
+    """Work allowance of one search (see ``WORK_PER_SECOND``)."""
+
+    def __init__(self, fitter: _Fitter, seconds: float):
+        self.fitter = fitter
+        self.limit = fitter.work + seconds * WORK_PER_SECOND
+        self.clock = time.perf_counter() + CLOCK_SAFETY_FACTOR * seconds
+
+    def spent(self) -> bool:
+        return self.fitter.work >= self.limit or time.perf_counter() > self.clock
+
+    def share(self, parts_left: int) -> "_Budget":
+        """Allowance for the next of ``parts_left`` alternatives: twice its even share,
+        so that one hopeless alternative cannot starve the others."""
+        part = _Budget(self.fitter, 0.0)
+        left = max(0.0, self.limit - self.fitter.work)
+        part.limit = self.fitter.work + min(left, 2.0 * left / max(1, parts_left))
+        part.clock = self.clock
+        return part
+
+
 @dataclass
 class _Plan:
     rooms: Dict[str, Tuple[Rect, RoomSpec]]
@@ -960,18 +1150,60 @@ class _Plan:
         return out
 
 
+def _outside_segments(r: Rect, others: Sequence[Rect]) -> List[Tuple[bool, float]]:
+    """(is road side, length) of every stretch of wall of ``r`` that no other room covers."""
+    u0, v0, u1, v1 = r
+    out: List[Tuple[bool, float]] = []
+    for side in ("front", "rear", "left", "right"):
+        if side in ("front", "rear"):
+            level, far, lo, hi, a, b = (v0, 3, u0, u1, 0, 2) if side == "front" else (v1, 1, u0, u1, 0, 2)
+        else:
+            level, far, lo, hi, a, b = (u0, 2, v0, v1, 1, 3) if side == "left" else (u1, 0, v0, v1, 1, 3)
+        covered = sorted((o[a], o[b]) for o in others if abs(o[far] - level) < 1e-6 and o[b] > lo and o[a] < hi)
+        pos = lo
+        for start, end in covered:
+            if start > pos + 1e-6:
+                out.append((side == "front", start - pos))
+            pos = max(pos, end)
+        if hi > pos + 1e-6:
+            out.append((side == "front", hi - pos))
+    return out
+
+
+def _window_area(r: Rect, others: Sequence[Rect], entrance_width: float) -> float:
+    """Largest window area ``r`` can get; ``entrance_width`` > 0 when it holds the front door."""
+    segments = _outside_segments(r, others)
+    door_at = -1
+    if entrance_width > 0.0:
+        fronts = [i for i, (front, _) in enumerate(segments) if front]
+        door_at = max(fronts, key=lambda i: segments[i][1]) if fronts else -1
+    total = 0.0
+    for i, (_, length) in enumerate(segments):
+        free = length - 2 * OPENING_CLEARANCE_M
+        if i == door_at:
+            free -= entrance_width + OPENING_CLEARANCE_M + ENTRANCE_INSET_M
+        width = min(free, MAX_WINDOW_WALL_SHARE * length)
+        if width >= MIN_WINDOW_M:
+            total += width * MAX_WINDOW_HEIGHT_M
+    return total
+
+
 def _plan_problem(
     plan_rects: Dict[str, Tuple[Rect, RoomSpec]], prog: _Program,
 ) -> Tuple[Optional[Polygon], Optional[str]]:
     """Validate a placed plan against the daylight / entrance / circulation
     rules.  Returns ``(footprint, None)`` when valid, else ``(None, reason)``."""
-    footprint = unary_union([box(*rect) for rect, _ in plan_rects.values()])
-    if not isinstance(footprint, Polygon) or footprint.is_empty or footprint.interiors:
-        return None, "footprint-not-simple"
-    edge_zone = footprint.boundary.buffer(1e-4)
+    all_rects = [rect for rect, _ in plan_rects.values()]
 
-    def exposed(line_pts: List[Tuple[float, float]]) -> float:
-        return LineString(line_pts).intersection(edge_zone).length
+    # Rooms never overlap, so a room's outside wall is its perimeter minus the
+    # walls it shares: no polygon work until every cheap rule has passed.
+    def outside_wall(r: Rect) -> float:
+        shared = sum(_shared_length(r, other) for other in all_rects if other is not r)
+        return 2.0 * (r[2] - r[0] + r[3] - r[1]) - shared
+
+    def outside_front(r: Rect) -> float:
+        in_front = (o for o in all_rects if abs(o[3] - r[1]) < 1e-6)
+        return (r[2] - r[0]) - sum(max(0.0, min(r[2], o[2]) - max(r[0], o[0])) for o in in_front)
 
     def rect_of(spec_id: str) -> Optional[Rect]:
         item = plan_rects.get(spec_id)
@@ -984,19 +1216,25 @@ def _plan_problem(
     has_passage = PASSAGE_ID in plan_rects
     entrance_ok = not (prog.living or prog.foyer)
     for rect, spec in plan_rects.values():
-        u0, v0, u1, v1 = rect
         need = _MIN_EXTERIOR.get(spec.type, 0.0)
         if need:
-            ring = [(u0, v0), (u1, v0), (u1, v1), (u0, v1), (u0, v0)]
-            if exposed(ring) < need - 1e-6:
+            if outside_wall(rect) < need - 1e-6:
                 # an interior toilet next to the passage is ventilated by exhaust
                 vented = spec.type in TOILETS and has_passage and wall(spec.id, PASSAGE_ID) >= 0.5
                 if not vented:
                     return None, f"daylight:{spec.type}"
-        if spec.type in ("living", "foyer", "lobby") and exposed([(u0, v0), (u1, v0)]) >= prog.entrance_frontage - 1e-6:
+        if spec.type in ("living", "foyer", "lobby") and outside_front(rect) >= prog.entrance_frontage - 1e-6:
             entrance_ok = True
     if not entrance_ok:
         return None, "entrance"
+    for living in prog.living:
+        r = rect_of(living.id)
+        if r is None:
+            continue
+        others = [o for o in all_rects if o is not r]
+        door = 0.0 if prog.foyer else prog.entrance_width
+        if _window_area(r, others, door) < MIN_GLAZING_RATIO * (r[2] - r[0]) * (r[3] - r[1]):
+            return None, "windows:living"
 
     if has_passage:
         if prog.living and not any(wall(s.id, PASSAGE_ID) >= MIN_DOOR_WALL_M for s in prog.living):
@@ -1044,6 +1282,12 @@ def _plan_problem(
     if prog.bay_on_living and prog.parking and prog.living:
         if wall(prog.parking[0].id, prog.living[0].id) < MIN_DOOR_WALL_M:
             return None, "parking-living"
+    for stair in prog.stairs:
+        if not any(_stair_fits_rect(rect_of(stair.id), rect_of(pid)) for pid in (PASSAGE_ID, *public_ids)):
+            return None, "stairs"
+    footprint = unary_union([box(*rect) for rect in all_rects])
+    if not isinstance(footprint, Polygon) or footprint.is_empty or footprint.interiors:
+        return None, "footprint-not-simple"
     return footprint, None
 
 
@@ -1113,7 +1357,7 @@ def _ordered_park_modes(
 
 
 def _search_blocks(
-    fitter: _Fitter, prog: _Program, blocks: List[_Block], deadline: float,
+    fitter: _Fitter, prog: _Program, blocks: List[_Block], budget: _Budget,
     front_set_back: Optional[float] = None,
 ) -> List[_Plan]:
     """Try the best block sizings of one block layout; return the valid plans."""
@@ -1122,6 +1366,7 @@ def _search_blocks(
     max_width, max_height = u_hi - u_lo, v_hi - v_lo
     # stacked blocks share the plot depth: leave every other block its minimum
     depth_cap = max_height - MIN_BLOCK_DEPTH_M * (len(blocks) - 1)
+    fitter.work += WORK_EVALUATE * sum(150 for block in blocks if block.sizings is None)
     size_options = [
         _candidate_sizes(
             block, max_width, depth_cap,
@@ -1152,7 +1397,7 @@ def _search_blocks(
 
     evaluated = 0
     for penalty, chosen in combos:
-        if time.perf_counter() > deadline or evaluated >= MAX_COMBINATIONS:
+        if budget.spent() or evaluated >= MAX_COMBINATIONS:
             break
         sizes = [(w, d) for w, d, _ in chosen]
         best: Optional[_Plan] = None
@@ -1172,6 +1417,7 @@ def _search_blocks(
             all_rects = dict(rooms)
             if park_rect is not None and park_spec is not None:
                 all_rects[park_spec.id] = (park_rect, park_spec)
+            fitter.work += WORK_CHECK
             footprint = _check_plan(all_rects, prog)
             if footprint is None:
                 continue
@@ -1202,30 +1448,39 @@ def _search_blocks(
 
 
 def _search(
-    poly_uv: Polygon, prog: _Program, template: str, mirror: bool, comfort: float, hub: bool = False,
+    fitter: _Fitter, prog: _Program, template: str, mirror: bool, comfort: float, hub: bool = False,
     budget_s: float = SEARCH_BUDGET_S,
 ) -> Optional[_Plan]:
     """Best plan over flat and stacked (wet-core) private layouts."""
     if template == "spine" and len(prog.beds) < MIN_BEDROOMS_FOR_SPINE:
         return None     # smaller houses are planned with rows / columns; the hall would only waste the budget
-    fitter = _Fitter(poly_uv)
-    deadline = time.perf_counter() + budget_s
-    plans: List[_Plan] = []
+    budget = _Budget(fitter, budget_s)
+    layouts: List[Tuple[bool, int]] = []
     for stack in (False, True):
         if stack and not (prog.attachments() and len(prog.toilets) > len(prog.attachments())):
             continue  # nothing to stack
         # spine: every arrangement twice - dining/kitchen column first, then living in the middle
         n_arrangements = (
-            2 * len(_spine_arrangements(prog, stack)) * len(SPINE_COLUMN_BIASES) if template == "spine" else 1
+            2 * len(_spine_arrangements(prog, stack)) * len(SPINE_COLUMN_BIASES) if template == "spine"
+            else 1 + len(_cols_arrangements(prog, stack)) if template == "cols" else 1
         )
-        for arrangement in range(n_arrangements):
-            blocks = _build_blocks(prog, template, mirror, comfort, stack, hub, arrangement)
-            if not blocks:
-                continue
-            found = _search_blocks(fitter, prog, blocks, deadline, FRONT_SET_BACK_M)
-            if not found:       # irregular plot: the usable land may start further back
-                found = _search_blocks(fitter, prog, blocks, deadline)
-            plans.extend(found)
+        layouts.extend((stack, arrangement) for arrangement in range(n_arrangements))
+
+    plans: List[_Plan] = []
+    for i, key in enumerate(layouts):
+        if budget.spent():
+            break
+        if key not in fitter.blocks:
+            built = _build_blocks(prog, template, mirror, comfort, key[0], hub, key[1])
+            fitter.blocks[key] = (built, prog.strict_kitchen)
+        blocks, prog.strict_kitchen = fitter.blocks[key]
+        if not blocks:
+            continue
+        part = budget.share(len(layouts) - i)
+        found = _search_blocks(fitter, prog, blocks, part, FRONT_SET_BACK_M)
+        if not found:       # irregular plot: the usable land may start further back
+            found = _search_blocks(fitter, prog, blocks, part)
+        plans.extend(found)
     return min(plans, key=lambda p: p.score) if plans else None
 
 
@@ -1256,6 +1511,8 @@ def generate(
 
     Returns the BSP-compatible result dict used by the rest of the pipeline.
     The plan is deterministic; ``rng`` is accepted for interface parity.
+    ``time_budget_s`` is converted to a fixed amount of work (see
+    ``WORK_PER_SECOND``), so a busy machine takes longer but plans the same house.
     """
     del rng  # the planner is deterministic
     template, mirror, comfort, hub = _parse_variation(variation)
@@ -1264,8 +1521,10 @@ def generate(
     if poly_uv is None or poly_uv.is_empty:
         raise PlanningError("plot polygon is empty")
 
+    fitter = _Fitter(poly_uv)       # shared by the searches below, so they reuse its caches
     prog = _Program.from_specs(specs)
     prog.entrance_frontage = max(MIN_ENTRANCE_FRONTAGE_M, entrance_width + ENTRANCE_CLEARANCE_M)
+    prog.entrance_width = entrance_width
     # Parking is the hardest thing to fit; give it half the budget, keep the rest
     # for the fallback without it.
     plan: Optional[_Plan] = None
@@ -1273,12 +1532,12 @@ def generate(
         # Best: the car bay opens straight into the living room.  If the plot
         # cannot give that, a bay elsewhere on the road is still better than none.
         prog.bay_on_living = True
-        plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.3 * time_budget_s)
+        plan = _search(fitter, prog, template, mirror, comfort, hub, 0.3 * time_budget_s)
         prog.bay_on_living = False
         if plan is None:
-            plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.25 * time_budget_s)
+            plan = _search(fitter, prog, template, mirror, comfort, hub, 0.25 * time_budget_s)
     else:
-        plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.5 * time_budget_s if prog.parking else time_budget_s)
+        plan = _search(fitter, prog, template, mirror, comfort, hub, 0.5 * time_budget_s if prog.parking else time_budget_s)
     omitted_parking: List[RoomSpec] = []
     if plan is None and prog.parking:
         # Parking is an optional extra: a house without a car bay is better than
@@ -1286,7 +1545,8 @@ def generate(
         omitted_parking = list(prog.parking)
         prog = _Program.from_specs([s for s in specs if s not in omitted_parking])
         prog.entrance_frontage = max(MIN_ENTRANCE_FRONTAGE_M, entrance_width + ENTRANCE_CLEARANCE_M)
-        plan = _search(poly_uv, prog, template, mirror, comfort, hub, 0.45 * time_budget_s)
+        prog.entrance_width = entrance_width
+        plan = _search(fitter, prog, template, mirror, comfort, hub, 0.45 * time_budget_s)
     if plan is None:
         raise PlanningError(f"no valid {template} plan fits this plot")
 

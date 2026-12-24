@@ -69,6 +69,12 @@ FORBIDDEN_DOOR_PAIRS: Set[frozenset] = {
     frozenset(("parking", "bathroom")),
     frozenset(("parking", "bedroom")),
     frozenset(("parking", "master_bedroom")),
+    frozenset(("staircase", "bedroom")),
+    frozenset(("staircase", "master_bedroom")),
+    frozenset(("staircase", "toilet")),
+    frozenset(("staircase", "bathroom")),
+    frozenset(("staircase", "kitchen")),
+    frozenset(("staircase", "parking")),
 }
 
 # Program table (area in sqm, width in m, aspect ratio cap)
@@ -91,6 +97,7 @@ DEFAULT_PROGRAM_TABLE: Dict[str, Dict[str, float]] = {
     "pooja": {"min": 2.0, "max": 5.0, "min_width": 1.1, "max_aspect": 2.5},
     "verandah": {"min": 1.5, "max": 25.0, "min_width": 1.0, "max_aspect": 8.0},
     "study": {"min": 8.0, "max": 16.0, "min_width": 2.4, "max_aspect": 2.5},
+    "staircase": {"min": 5.8, "max": 12.0, "min_width": 2.0, "max_aspect": 3.5},
 }
 
 
@@ -192,8 +199,21 @@ def _mrr_dims(poly: Polygon) -> Tuple[float, float, float]:
         return w, l, ar
 
 
+# Rooms that are of no use without this piece.
+ESSENTIAL_FURNITURE: Dict[str, Tuple[str, ...]] = {
+    "bedroom": ("bed",), "master_bedroom": ("bed",), "living": ("sofa",), "dining": ("dining_table",),
+    "kitchen": ("kitchen_counter",), "toilet": ("wc", "basin"), "bathroom": ("wc", "basin"),
+    "parking": ("car",), "staircase": ("stairs",),
+}
+
+
 def _inscribed_diameter(poly: Polygon) -> float:
     try:
+        # In a rectangle it is exactly the short side; searching for it is slow, above all in a long passage.
+        box = poly.minimum_rotated_rectangle
+        if isinstance(box, Polygon) and box.area - poly.area <= 1e-3 * math.sqrt(box.area):
+            (x0, y0), (x1, y1), (x2, y2) = box.exterior.coords[:3]
+            return min(math.hypot(x1 - x0, y1 - y0), math.hypot(x2 - x1, y2 - y1))
         pt = polylabel(poly, tolerance=0.01)
         return 2.0 * pt.distance(poly.exterior)
     except Exception:
@@ -246,7 +266,9 @@ def audit_candidate(
             "orthogonality_ratio": float,
         }
     """
-    prog = program_table or DEFAULT_PROGRAM_TABLE
+    prog = program_table or program_table_for(
+        candidate.get("spaciousness") or (response_data.get("layout") or {}).get("spaciousness")
+    )
     audit_checks: List[Dict[str, Any]] = []
     errors: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
@@ -344,7 +366,7 @@ def audit_candidate(
         if angs:
             min_ang = min(a for _, a in angs)
             min_req = 45.0 if (stype in HABITABLE_TYPES or stype == "kitchen") else (
-                30.0 if stype in (TOILET_TYPES | {"utility", "store", "dressing"}) else 20.0
+                30.0 if stype in (TOILET_TYPES | {"utility", "store", "dressing", "staircase"}) else 20.0
             )
             if min_ang < min_req - 0.1:
                 detail = {"id": sid, "type": stype, "min_angle_deg": round(min_ang, 2), "required_deg": min_req}
@@ -1018,16 +1040,28 @@ def audit_candidate(
                 dy = coords[i + 1][1] - coords[i][1]
                 L = math.hypot(dx, dy)
                 if L >= 0.05:
-                    edges.append((L, math.degrees(math.atan2(dy, dx)) % 90.0))
+                    middle = Point(coords[i][0] + 0.5 * dx, coords[i][1] + 0.5 * dy)
+                    on_outline = buildable_poly is not None and buildable_poly.exterior.distance(middle) < 0.05
+                    edges.append((L, math.degrees(math.atan2(dy, dx)) % 90.0, on_outline))
             if edges:
-                # Dominant angle mod 90 (longest edge)
-                dom_ang = max(edges, key=lambda e: e[0])[1]
+                # Dominant angle mod 90: the direction most of the wall length follows.
+                # (The longest single wall may be the slanted one.)
+                def _off(a: float, b: float) -> float:
+                    return min(abs(a - b), 90.0 - abs(a - b))
+
+                dom_ang = max(
+                    edges,
+                    key=lambda e: (round(sum(o[0] for o in edges if _off(o[1], e[1]) <= 2.0), 3), e[0]),
+                )[1]
                 oblique_edges = [
                     e for e in edges
-                    if min(abs(e[1] - dom_ang), 90.0 - abs(e[1] - dom_ang)) > 15.0
+                    if _off(e[1], dom_ang) > 15.0
                 ]
                 too_acute = [a for _, a in angs if a < 60.0 - 0.1]
-                if len(oblique_edges) > 1 or too_acute:
+                # The house may follow the plot: two slanted walls are fine when they are
+                # the plot's own outline, inside the house one is the limit.
+                inside_oblique = [e for e in oblique_edges if not e[2]]
+                if len(inside_oblique) > 1 or len(oblique_edges) > 2 or too_acute:
                     detail = {
                         "room_id": rid,
                         "type": rtype,
@@ -1047,6 +1081,44 @@ def audit_candidate(
         "passed": len(ortho_failures) == 0,
         "details": {"orthogonality_ratio": orthogonality_ratio, "failures": ortho_failures},
     })
+
+    # ──────────────────────────────────────────────────────────────
+    # FURNITURE_FIT: pieces stand on clear floor, apart from each other and clear of doors
+    # ──────────────────────────────────────────────────────────────
+    if candidate.get("furniture") is not None:
+        furniture_failures: List[Dict[str, Any]] = []
+        placed: Dict[str, List[Tuple[str, Polygon]]] = defaultdict(list)
+        for item in candidate["furniture"]:
+            room, shape = room_map.get(item["room_id"]), _to_poly(item["polygon"])
+            floor = _to_poly((room or {}).get("carpet_polygon") or [])
+            if room is None or shape is None or floor is None or shape.difference(floor.buffer(0.01)).area > 0.005:
+                furniture_failures.append({"id": item["id"], "problem": "not on the clear floor of its room"})
+                continue
+            for other_id, other in placed[item["room_id"]]:
+                if shape.intersection(other).area > 0.005:
+                    furniture_failures.append({"id": item["id"], "problem": f"overlaps {other_id}"})
+            placed[item["room_id"]].append((item["id"], shape))
+            if item["type"] in ("car", "stairs"):
+                continue            # reached through their own opening
+            for door in [*doors_raw, *entrances_raw]:
+                if item["room_id"] not in (door.get("from_room"), door.get("to_room"), door.get("room_id")):
+                    continue
+                way_in = Point(door["position"]["x"], door["position"]["y"]).buffer(0.45 * float(door["width"]))
+                if shape.intersection(way_in).area > 0.005:
+                    furniture_failures.append({"id": item["id"], "problem": f"blocks door {door.get('id')}"})
+        for failure in furniture_failures:
+            add_error("FURNITURE_FIT", f"Furniture '{failure['id']}' {failure['problem']}", failure)
+        standing = {(i["room_id"], i["type"]) for i in candidate["furniture"]}
+        without = [
+            {"room_id": rid, "type": needed}
+            for rid, room in room_map.items()
+            for needed in ESSENTIAL_FURNITURE.get(str(room.get("type", "")).lower(), ()) if (rid, needed) not in standing
+        ]
+        audit_checks.append({
+            "name": "FURNITURE_FIT",
+            "passed": not furniture_failures and not without,
+            "details": {"failures": furniture_failures, "without": without},
+        })
 
     passed_count = sum(1 for c in audit_checks if c["passed"])
     constraint_compliance = round(passed_count / len(audit_checks), 4) if audit_checks else 1.0

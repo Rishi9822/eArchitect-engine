@@ -73,13 +73,23 @@ def test_api_returns_valid_three_bhk_on_irregular_plots(client, plot_id):
 
 
 def test_programme_that_cannot_fit_is_reduced_not_rejected(client):
-    resp = client.post("/api/v1/layouts/generate", json=_item("rect_15x12_east")["request"])
+    request = _item("rect_15x12_east")["request"]
+    request["plot"]["points"] = [{"x": x, "y": y} for x, y in ((0, 0), (13, 0), (13, 11), (0, 11))]
+    resp = client.post("/api/v1/layouts/generate", json=request)
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert any(w["code"] == "PROGRAM_DEGRADED" for w in body["warnings"])
     best = body["candidates"][0]
     assert best["validation"]["valid"] is True
-    assert sum(r["type"] in ("bedroom", "master_bedroom") for r in best["rooms"]) < 3
+    assert sum(r["type"] in ("bedroom", "master_bedroom", "toilet") for r in best["rooms"]) < 6
+
+
+def test_three_bhk_fits_a_compact_plot(client):
+    """15 x 12 m used to lose a bedroom."""
+    body = client.post("/api/v1/layouts/generate", json=_item("rect_15x12_east")["request"]).json()
+    types = [r["type"] for r in body["candidates"][0]["rooms"]]
+    assert types.count("bedroom") == 2 and "master_bedroom" in types and types.count("toilet") == 3
+    assert not any(w["code"] == "PROGRAM_DEGRADED" for w in body["warnings"])
 
 
 def test_degradation_ladder_steps_down_gradually():
@@ -95,14 +105,14 @@ def test_degradation_ladder_steps_down_gradually():
     assert "study" not in types[0] and "pooja" not in types[0]           # extras go first
     assert types[0].count("bedroom") == 2
     beds = [sum(t in ("bedroom", "master_bedroom") for t in level) for level in types]
-    half = len(types) // 2
-    for part in (beds[:half], beds[half:]):                                # master pass, then plain-bedroom pass
-        assert part == sorted(part, reverse=True)                          # never grows within a pass
+    assert beds == sorted(beds, reverse=True)                             # a bedroom is only given up once
     assert min(beds) == 1
-    assert all("master_bedroom" not in level for level in types[half:])
-    assert any("master_bedroom" in level for level in types[:half])
-    toilets = [level.count("toilet") for level in types]
-    assert all(t >= 1 for t in toilets)
+    assert any("master_bedroom" in level for level in types)
+    for level in types:
+        assert level.count("toilet") >= 1
+        if "master_bedroom" in level:
+            assert level.count("toilet") >= 2                             # a master needs a toilet of its own
+            assert [t.replace("master_", "") for t in level] in types     # also tried as an ordinary bedroom
 
 
 def test_generous_rooms_use_more_of_the_plot(client):
@@ -113,6 +123,7 @@ def test_generous_rooms_use_more_of_the_plot(client):
         {"type": "bedroom", "count": 2, "min_area": 120},
         {"type": "toilet", "count": 2, "min_area": 40},
     ])
+    base["request"]["preferences"]["spaciousness"] = "standard"
     standard = client.post("/api/v1/layouts/generate", json=base["request"]).json()
     generous_req = copy.deepcopy(base["request"])
     generous_req["preferences"]["spaciousness"] = "generous"

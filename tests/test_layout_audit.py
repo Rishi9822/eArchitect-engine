@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from app.layout_audit import audit_candidate
 
 
@@ -76,3 +78,16 @@ def test_audit_catches_all_hexagon_v2_0_0_c12_failures():
         and abs(e["details"].get("measurements_wf", 0) - 12.579) < 0.01
         for e in errors
     ), msgs
+
+
+@pytest.mark.parametrize("width,length,angle", [(1.1, 14.8, 0.0), (1.1, 14.8, 37.0), (3.0, 3.0, 12.0)])
+def test_clear_width_of_a_rectangle_is_its_short_side(width, length, angle):
+    from shapely.affinity import rotate
+    from shapely.geometry import box
+
+    from app.layout_audit import _inscribed_diameter
+    room = rotate(box(0, 0, length, width), angle)
+    assert _inscribed_diameter(room) == pytest.approx(width, abs=1e-6)
+    # A corner cut off, however small, is no rectangle any more: the search answers, and never more than the short side.
+    cut = rotate(box(0, 0, length, width).difference(rotate(box(-0.5, -0.5, 0.5, 0.5), 45)), angle)
+    assert width - 0.025 <= _inscribed_diameter(cut) <= width + 1e-6 or length == width

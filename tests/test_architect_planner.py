@@ -27,7 +27,7 @@ VARIATIONS = [
 ]
 
 
-def _inputs(item):
+def _inputs(item, stairs=True):
     req = GenerateLayoutRequest(**item["request"])
     plot = normalize_polygon([(p.x, p.y) for p in req.plot.points])
     inner = apply_setback(plot, req.plot.setback)
@@ -40,12 +40,12 @@ def _inputs(item):
         }
         for rr in req.rooms for i in range(rr.count)
     ]
-    specs = build_room_specs(reqs, req.preferences.model_dump())
+    specs = build_room_specs(reqs, {**req.preferences.model_dump(), "staircase": stairs})
     return req, inner, specs
 
 
-def _plan(item, variation):
-    req, inner, specs = _inputs(item)
+def _plan(item, variation, stairs=True):
+    req, inner, specs = _inputs(item, stairs)
     return inner, specs, architect.generate(
         inner, specs, random.Random(0), req.plot.facing, variation, req.plot.road_side,
     )
@@ -55,11 +55,14 @@ def _plan(item, variation):
 def test_every_corpus_plot_has_a_plan(item):
     """At least one variation plans every corpus plot (convex, L/T, concave)."""
     planned = []
-    for variation in VARIATIONS:
-        try:
-            planned.append(_plan(item, variation))
-        except architect.PlanningError:
-            continue
+    for stairs in (True, False):         # the service leaves the staircase out last of all
+        for variation in VARIATIONS:
+            try:
+                planned.append(_plan(item, variation, stairs))
+            except architect.PlanningError:
+                continue
+        if planned:
+            break
     assert planned, f"{item['id']}: no variation produced a plan"
 
     for inner, specs, result in planned:

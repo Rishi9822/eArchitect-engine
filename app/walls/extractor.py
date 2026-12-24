@@ -47,6 +47,8 @@ logger = logging.getLogger(__name__)
 
 # Tolerance for perimeter conservation assertion (metres)
 _PERIMETER_CONSERVATION_TOL = 0.5
+# A room corner this close to the perimeter lies on it
+CORNER_ON_PERIMETER_TOL_M = 0.002
 
 
 def _is_valid_wall_line(line: LineString) -> bool:
@@ -190,6 +192,13 @@ def _collect_interior_split_points(
                         split_pts.append(pt)
 
         _add_points(inters)
+
+        # On slanted walls a room corner misses the perimeter by floating-point noise and
+        # the intersection above does not contain it: take the corners themselves too.
+        for c in poly.exterior.coords[:-1]:
+            corner = ShapelyPoint(c)
+            if boundary_ring.distance(corner) <= CORNER_ON_PERIMETER_TOL_M:
+                _add_points(corner)
 
     return split_pts
 

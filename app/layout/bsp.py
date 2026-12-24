@@ -189,6 +189,25 @@ def build_room_specs(
                 )
             )
 
+    # The roof has to be reachable, so every house gets a staircase unless told otherwise
+    if preferences.get("staircase") and not any(s.type == "staircase" for s in specs):
+        cap_min, cap_max = ROOM_AREA_CAPS_SQM["staircase"]
+        defaults = get_room_defaults("staircase")
+        specs.append(
+            RoomSpec(
+                id="staircase_0",
+                type="staircase",
+                zone=ZONE_MAP["staircase"],
+                min_area_sqm=cap_min,
+                max_area_sqm=cap_max,
+                min_width_m=defaults.min_width_ft * FT_TO_M,
+                min_length_m=defaults.min_length_ft * FT_TO_M,
+                preferred_aspect_ratio=defaults.preferred_aspect_ratio,
+                max_aspect_ratio=defaults.max_aspect_ratio,
+                priority=60,
+            )
+        )
+
     return specs
 
 

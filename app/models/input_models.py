@@ -102,8 +102,16 @@ class PreferencesInput(BaseModel):
     parking: bool = False
     ventilation_priority: bool = False
     natural_light_priority: bool = False
-    spaciousness: Literal["standard", "generous"] = Field(
-        "standard", description="'generous' lets rooms grow so the house uses more of the plot"
+    staircase: bool = Field(
+        True, description="Plan a staircase to the roof (also for a ground-floor-only house)",
+    )
+    vastu: bool = Field(False, description="Prefer plans whose rooms stand in their Vastu directions")
+    spaciousness: Literal["auto", "standard", "generous"] = Field(
+        "auto",
+        description=(
+            "'generous' lets rooms grow so the house uses more of the plot; "
+            "'auto' does that when the plot is large for the requested rooms"
+        ),
     )
 
 

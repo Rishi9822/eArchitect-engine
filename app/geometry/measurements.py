@@ -136,7 +136,7 @@ def compute_measurements(
         "floor_area_sqft": round(built_up_area_sqm * SQ_M_TO_SQ_FT, 2),
         "roof_area_sqm": round(built_up_area_sqm, 4),
         "roof_area_sqft": round(built_up_area_sqm * SQ_M_TO_SQ_FT, 2),
-        "total_door_count": len(doors) + (len(entrances) if entrances else 0),
+        "total_door_count": sum(1 for d in doors if d.get("type") != "opening") + (len(entrances) if entrances else 0),
         "total_window_count": len(windows),
         "perimeter_m": round(perimeter, 4),
         "corridor_area_sqm": round(corridor_area_sqm, 4),

@@ -25,9 +25,13 @@ from ..layout.strategies import dispatch_strategy
 
 logger = logging.getLogger(__name__)
 
-PRIMARY_STRATEGY = "architect"
-PLANNING_BUDGET_S = 9.0        # total planner time per request, shared by all variations
-MIN_VARIATION_BUDGET_S = 0.4
+PLOT_STRATEGY = "plot_bsp"           # the house takes the shape of the plot
+PRIMARY_STRATEGY = "architect"       # backup: a rectangular house inside the plot
+# Planner effort per variation.  The planner turns it into a fixed amount of work, so
+# results do not depend on how busy the machine is; most searches finish well under it.
+PLANNING_BUDGET_S = 4.0
+# Safety net for very slow machines: past this, variations are skipped once a plan exists.
+PLANNING_CLOCK_LIMIT_S = 20.0
 
 
 def _derive_seed(base_seed: int, strategy: str, variation: str, index: int) -> int:
@@ -49,6 +53,9 @@ def generate_candidates(
     entrance_width: float = 1.2,
     planning_budget_s: float = PLANNING_BUDGET_S,
     allow_fallback: bool = True,
+    planner: str = PRIMARY_STRATEGY,
+    spaciousness: str = "standard",
+    vastu: bool = False,
 ) -> List[Dict]:
     """
     Generate an internal pool of layout candidates using diverse strategy-variation pairs.
@@ -65,6 +72,9 @@ def generate_candidates(
         facing:          plot facing direction
         road_side:       plot road side ("front", "back", "left", "right")
         entrance_width:  requested main-entrance width (m); the planner reserves frontage for it
+        planner:         PLOT_STRATEGY (no fallback) or PRIMARY_STRATEGY (falls back to the legacy families)
+        spaciousness:    how far rooms may grow (plot-filling planner)
+        vastu:           prefer rooms in their Vastu directions (plot-filling planner)
 
     Returns:
         list of candidate dicts with BSP results, strategy, and variation
@@ -83,15 +93,17 @@ def generate_candidates(
 
     pairs = [(i, *CANDIDATE_STRATEGY_VARIATION_PAIRS[i % total_pairs]) for i in range(internal_count)]
     primary = [p for p in pairs if p[1] == PRIMARY_STRATEGY]
-    fallback_pairs = [p for p in pairs if p[1] != PRIMARY_STRATEGY]
+    fallback_pairs = [p for p in pairs if p[1] not in (PRIMARY_STRATEGY, PLOT_STRATEGY)]
 
     candidates: List[Dict] = []
 
     started = time.perf_counter()
 
-    def run(batch):
+    def run(batch, with_bay: bool = True):
         for i, strategy, variation in batch:
-            remaining = max(MIN_VARIATION_BUDGET_S, planning_budget_s - (time.perf_counter() - started))
+            if candidates and time.perf_counter() - started > PLANNING_CLOCK_LIMIT_S:
+                logger.warning("Planning took over %.0f s; skipping the remaining variations", PLANNING_CLOCK_LIMIT_S)
+                break
             candidate_seed = _derive_seed(base_seed, strategy, variation, i)
             logger.info(
                 "Generating candidate %d/%d (strategy=%s, variation=%s, seed=%d)",
@@ -108,7 +120,11 @@ def generate_candidates(
                     variation=variation,
                     road_side=road_side,
                     entrance_width=entrance_width,
-                    time_budget_s=min(remaining, 2 * planning_budget_s / max(1, len(batch))) if strategy == PRIMARY_STRATEGY else None,
+                    time_budget_s=planning_budget_s if strategy == PRIMARY_STRATEGY else None,
+                    spaciousness=spaciousness,
+                    with_bay=with_bay,
+                    effort=planning_budget_s / PLANNING_BUDGET_S,
+                    vastu=vastu,
                 )
                 result["seed"] = candidate_seed
                 result["candidate_index"] = i
@@ -120,6 +136,13 @@ def generate_candidates(
                     "Candidate %d (strategy=%s, var=%s) failed: %s",
                     i + 1, strategy, variation, exc,
                 )
+
+    if planner == PLOT_STRATEGY:
+        batch = [p for p in pairs if p[1] == PLOT_STRATEGY]
+        run(batch)
+        if not candidates and any(s.type == "parking" for s in specs):
+            run(batch, with_bay=False)       # no arrangement at all has room for the car
+        return candidates
 
     # The architect planner is the primary engine; the legacy BSP families are
     # only a fallback for plots it cannot plan (they rarely pass the audit).

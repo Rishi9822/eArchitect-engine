@@ -12,7 +12,12 @@ The Engine is the mathematical foundation for the larger **eArchitect SaaS platf
 
 - **Plot Geometry Validation**: Comprehensive checks for minimum vertices, self-intersections, non-finite coords, zero-length edges, and orientation.
 - **Setback Handling**: Inward buffer calculation with flat/mitre joins and collapse protection.
-- **Architect Planner (footprint-first)**: Works like a draftsperson on irregular plots. It rotates the plot into a street-aligned frame, plans one or two orthogonal blocks of rooms (public front block, private rear block with a passage; or public and private columns around a central passage; or a single column along a side passage for narrow plots), and fits the blocks inside the polygon. Rooms tile the footprint exactly, so there are no slivers, dead corners or oddly shaped rooms; leftover plot land is reported as open yard (`open_land_area_sqm`).
+- **Plot BSP Planner (main planner)**: Divides the whole buildable polygon into rooms, so the house takes the shape of the irregular plot. Most rooms are rectangular, edge rooms follow the plot's slanted walls, and odd corners become a store, utility or verandah.
+- **Staircase to the roof**: Planned by default, also for a ground-floor-only house (`preferences.staircase`).
+- **Furniture**: Beds, wardrobes, kitchen counter, sanitary ware, dining table, car and stair flights are placed to scale, clear of door swings, which proves that they fit; the audit checks them independently.
+- **Editing**: Move walls, swap rooms, or lock rooms and plan the rest again (`POST /api/v1/layouts/edit`).
+- **Vastu**: Optional preference (`preferences.vastu`) with a report per room. It chooses between sound plans and never overrides a building rule.
+- **Architect Planner (footprint-first, the backup)**: Works like a draftsperson on irregular plots. It rotates the plot into a street-aligned frame, plans one or two orthogonal blocks of rooms (public front block, private rear block with a passage; or public and private columns around a central passage; or a single column along a side passage for narrow plots), and fits the blocks inside the polygon. Rooms tile the footprint exactly, so there are no slivers, dead corners or oddly shaped rooms; leftover plot land is reported as open yard (`open_land_area_sqm`).
 - **Independent Architectural Audit**: Every candidate is checked by `app/layout_audit.py` (polygon hygiene, closed envelope, openings, toilet access, circulation, room sizes, light and ventilation, entrance, area accounting, orthogonality). Invalid candidates are never returned as results; a request with no valid layout gets `422 LAYOUT_INFEASIBLE`.
 - **Graceful Degradation**: If the full programme cannot fit, the engine retries as a 1BHK (then without a separate dining room) and says so in a `PROGRAM_DEGRADED` warning; parking that cannot be fitted is reported as `OPTIONAL_ROOM_OMITTED`.
 - **Legacy BSP strategies**: the older recursive-BSP families remain only as a fallback when the architect planner cannot plan a plot.
@@ -107,7 +112,24 @@ app/
 - `POST /api/v1/layouts/generate` — Primary layout generation endpoint
 - `POST /generate-layout` — Backward-compatible alias
 
-#### Request Schema Example
+### 3. Edit a Layout
+
+- `POST /api/v1/layouts/edit` — change a plan the engine made before
+
+The engine keeps nothing between requests. Send `plot`, `rooms`, `entrance` and `preferences` exactly as in the generate request, the
+rooms of the candidate as `plan` (`{"rooms": [{"id", "type", "polygon"}], "spaciousness", "added_rooms"}`), and one `operation`:
+
+| `kind` | Fields | Result |
+|---|---|---|
+| `move_wall` | `start`, `end`, `distance` | The wall of the candidate's `movable_walls` moved along its `normal` (metres, between `min` and `max`) |
+| `swap_rooms` | `room_a`, `room_b` | The two rooms change places |
+| `replan` | `locked`, `attempt` | Up to 3 other arrangements of the unlocked rooms; the passage and the car bay stay |
+| `check` | | The same plan, completed and audited (to reopen a saved plan) |
+
+The response has the shape of a generate response. After `move_wall` and `swap_rooms` read `validation`: a plan that now breaks a rule is
+returned with its errors, so that the user can see why. `replan` only returns valid plans.
+
+#### Request Schema Example (generate)
 
 ```json
 {
@@ -137,7 +159,9 @@ app/
   "preferences": {
     "parking": true,
     "ventilation_priority": true,
-    "natural_light_priority": true
+    "natural_light_priority": true,
+    "staircase": true,
+    "vastu": false
   },
   "candidate_count": 3,
   "seed": 42
@@ -272,6 +296,8 @@ Common error codes:
 - `NO_BUILDABLE_AREA`: Setback completely eliminates the plot area.
 - `ROOM_REQUIREMENT_INVALID`: Room requirement specification is invalid.
 - `LAYOUT_INFEASIBLE`: Requested room areas cannot physically fit inside the buildable polygon.
+- `EDIT_INVALID`: The change is impossible (no such wall, a room would be cut in pieces, rooms overlap ...); the message is written for the user.
+- `EDIT_NO_ALTERNATIVE`: No other good arrangement exists with these rooms locked.
 - `INVALID_REQUEST`: The body failed validation (see "Request limits").
 - `REQUEST_TIMEOUT` (504): Generation exceeded `ENGINE_REQUEST_TIMEOUT_S`.
 - `GEOMETRY_INVALID`: Internal geometric computation failure.

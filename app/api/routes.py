@@ -3,6 +3,7 @@ API v1 routes for the eArchitect Geometry Engine.
 
 Endpoints:
     POST /api/v1/layouts/generate  — generate floor plan layout(s)
+    POST /api/v1/layouts/edit      — change a plan (move a wall, swap rooms, replan the rest)
     GET  /api/v1/health            — health check
     GET  /api/v1/version           — engine version info
 
@@ -15,7 +16,7 @@ import asyncio
 import functools
 import logging
 import uuid
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 import anyio
 from fastapi import APIRouter, Query
@@ -25,7 +26,9 @@ from ..config import (
     ENGINE_VERSION, ENGINE_BUILD, RULES_VERSION, ENGINE_NAME,
     MAX_CONCURRENT_LAYOUTS, REQUEST_TIMEOUT_S,
 )
+from ..models.edit_models import EditLayoutRequest
 from ..models.input_models import GenerateLayoutRequest
+from ..services.edit_service import edit_layout_response
 from ..services.layout_service import generate_layout_response
 from .errors import EngineError, RequestTimeoutError
 
@@ -67,8 +70,8 @@ def _get_limiter() -> anyio.CapacityLimiter:
     return _generation_limiter
 
 
-async def _run_generation(request: GenerateLayoutRequest, debug: Optional[str]):
-    """Run the (CPU-bound) generator off the event loop with a wall-clock limit.
+async def _run_limited(work: Callable[[], dict]):
+    """Run CPU-bound planning off the event loop with a wall-clock limit.
 
     * a capacity limiter bounds how many layouts are computed at once;
     * the request fails with 504 after ``REQUEST_TIMEOUT_S`` instead of hanging;
@@ -76,10 +79,7 @@ async def _run_generation(request: GenerateLayoutRequest, debug: Optional[str]):
     """
     try:
         return await asyncio.wait_for(
-            anyio.to_thread.run_sync(
-                functools.partial(generate_layout_response, request, debug=debug),
-                limiter=_get_limiter(),
-            ),
+            anyio.to_thread.run_sync(work, limiter=_get_limiter()),
             timeout=REQUEST_TIMEOUT_S,
         )
     except asyncio.TimeoutError:
@@ -122,7 +122,23 @@ async def generate_layout_v1(
     debug: Optional[Literal["full"]] = Query(default=None),
 ):
     """Generate one or more layout candidates."""
-    return await _run_generation(request, debug)
+    return await _run_limited(functools.partial(generate_layout_response, request, debug=debug))
+
+
+@v1_router.post(
+    "/layouts/edit",
+    tags=["layout"],
+    summary="Change a plan: move a wall, swap rooms, or plan the unlocked rooms again",
+    description=(
+        "Takes the original request plus the rooms of a candidate as they stand now. "
+        "A moved wall or a swap is returned with its problems listed when it breaks a rule; "
+        "'replan' returns up to three valid alternatives. Nothing is stored. "
+        "Responds 422 EDIT_INVALID when the change is impossible and "
+        "422 EDIT_NO_ALTERNATIVE when no other arrangement was found."
+    ),
+)
+async def edit_layout_v1(request: EditLayoutRequest):
+    return await _run_limited(functools.partial(edit_layout_response, request))
 
 
 # Singular alias kept for clients that call /layout/generate.
@@ -149,4 +165,4 @@ async def generate_layout_compat(
     debug: Optional[Literal["full"]] = Query(default=None),
 ):
     """Backward-compatible endpoint — delegates to v1."""
-    return await _run_generation(request, debug)
+    return await _run_limited(functools.partial(generate_layout_response, request, debug=debug))

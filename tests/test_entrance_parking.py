@@ -12,6 +12,8 @@ import math
 import pytest
 from fastapi.testclient import TestClient
 from shapely.geometry import Point, Polygon, box
+from shapely.geometry.polygon import orient
+from shapely.ops import unary_union
 
 from app.layout.doors import classify_door_edge, generate_doors
 from app.layout.entrance import _road_side_boundary, access_facing, generate_entrance
@@ -59,6 +61,25 @@ def _poly(points):
     return Polygon([(p["x"], p["y"]) for p in points])
 
 
+def _ways(candidate):
+    """Every way between two spaces: the doors and the front door out of a parking space."""
+    ways = [(d["from_room"], d["to_room"]) for d in candidate["doors"]]
+    return ways + [(e["from_room"], e["room_id"]) for e in candidate["entrances"] if e.get("from_room")]
+
+
+def _bay_frontage(candidate, bearing, tolerance):
+    """How much of the parking's outline is an outside wall of the house looking ``bearing``."""
+    entrance = candidate["entrances"][0]
+    outline = unary_union([_poly(r["polygon"]).buffer(0.01, join_style=2) for r in candidate["rooms"]]).exterior
+    bay = orient(next(_poly(r["polygon"]) for r in candidate["rooms"] if r["id"] == entrance["from_room"]))
+    total = 0.0
+    for (x0, y0), (x1, y1) in zip(bay.exterior.coords, list(bay.exterior.coords)[1:]):
+        outward = math.degrees(math.atan2(y1 - y0, x0 - x1)) % 360          # compass bearing: 0 = +y, 90 = +x
+        if outline.distance(Point((x0 + x1) / 2, (y0 + y1) / 2)) < 0.03 and _angle_between(outward, bearing) <= tolerance:
+            total += math.hypot(x1 - x0, y1 - y0)
+    return total
+
+
 # ─────────────────────────────────────────────
 # Which edge is "the road"
 # ─────────────────────────────────────────────
@@ -101,9 +122,13 @@ def test_slanted_edges_still_count_when_nothing_faces_the_side_squarely():
 def test_entrance_faces_the_requested_side(points, side, tolerance):
     for cand in _generate(points, "south", side):
         wanted = (FACING_BEARING["south"] + SIDE_OFFSET[side]) % 360
-        assert _angle_between(_entrance_bearing(cand), wanted) <= tolerance, (
-            f"entrance faces {_entrance_bearing(cand)} deg, wanted {wanted}"
-        )
+        if cand["entrances"][0].get("from_room"):
+            # arrival through the parking: it is the parking that opens to the side asked for
+            assert _bay_frontage(cand, wanted, tolerance) >= 1.0, f"the parking does not open towards {wanted}"
+        else:
+            assert _angle_between(_entrance_bearing(cand), wanted) <= tolerance, (
+                f"entrance faces {_entrance_bearing(cand)} deg, wanted {wanted}"
+            )
 
 
 @pytest.mark.parametrize("side", ["left", "right", "back"])
@@ -131,11 +156,20 @@ def test_car_bay_is_beside_the_entrance(side):
     assert checked, "parking should fit on a 20 x 15 m plot"
 
 
+def test_the_front_door_is_in_the_parking_wall_when_the_parking_reaches_the_road():
+    inner = box(0, 0, 11, 10)
+    rooms = {"living_0": box(0, 0, 8, 5), "parking_0": box(8, 0, 11, 5.5), "bedroom_0": box(0, 5, 8, 10)}
+    types = {"living_0": "living", "parking_0": "parking", "bedroom_0": "bedroom"}
+    ent = generate_entrance(inner, rooms, types, {"side": "front", "width": 1.2}, "south")
+    assert (ent["room_id"], ent["from_room"]) == ("living_0", "parking_0")
+    assert (ent["position"]["x"], ent["position"]["y"]) == pytest.approx((8.0, 0.5 + 0.6), abs=1e-3)   # near the road
+
+
 def test_entrance_moves_towards_the_car_bay():
     inner = box(0, 0, 11, 10)
     rooms = {
         "living_0": box(0, 0, 8, 5),
-        "parking_0": box(8, 0, 11, 5.5),
+        "parking_0": box(8, 5, 11, 10),          # behind: no wall shared with the living room
         "bedroom_0": box(0, 5, 8, 10),
     }
     types = {"living_0": "living", "parking_0": "parking", "bedroom_0": "bedroom"}
@@ -283,8 +317,7 @@ def test_car_bay_opens_into_the_living_room(side):
         bay = _poly(cand["parking"][0]["polygon"])
         assert bay.buffer(0.02).intersection(living.boundary).length >= 1.4
         assert any(
-            {types.get(d["from_room"]), types.get(d["to_room"])} == {"parking", "living"}
-            for d in cand["doors"]
+            {types.get(a), types.get(b)} == {"parking", "living"} for a, b in _ways(cand)
         ), "no door between the car bay and the living room"
 
 

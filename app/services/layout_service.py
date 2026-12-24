@@ -14,14 +14,16 @@ import logging
 import math
 import time
 import uuid
+from dataclasses import replace
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from shapely.geometry import Polygon
 
 from ..layout_audit import audit_candidate, program_table_for
 
 from ..config import (
+    REQUEST_TIMEOUT_S,
     ENGINE_VERSION,
     MAX_MAIN_ENTRANCE_WIDTH_M,
     ENGINE_BUILD,
@@ -33,6 +35,9 @@ from ..config import (
     DEAD_SPACE_MIN_AREA_SQM,
     DOOR_ADJACENCY_FORBIDDEN,
     ROOM_PROGRAM_SPECS,
+    VARIANT_PROGRAM_SPECS,
+    LIVING_DINING,
+    TWO_WHEELER,
     SPACIOUSNESS_FACTORS,
     resolve_spaciousness,
     scaled_program_specs,
@@ -92,6 +97,8 @@ from ..layout.constraints import (
 
 from ..layout.entrance import access_facing, generate_entrance
 from ..layout.doors import generate_doors, _matches
+from ..layout.alternatives import rearranged
+from ..layout.ground import MIN_VISIBLE_CHANGE, ground_by_use, visible_change
 from ..layout.edit import EditError, movable_walls, read_plan
 from ..layout.furniture import furnish
 from ..layout.strategies.architect import _Program
@@ -104,7 +111,7 @@ from ..layout.corridor import build_corridor_data
 from ..walls.extractor import extract_wall_segments
 from ..scoring.scorer import score_layout
 from ..optimization.candidates import PLANNING_BUDGET_S, PLOT_STRATEGY, PRIMARY_STRATEGY, generate_candidates
-from ..optimization.ranking import rank_candidates
+from ..optimization.ranking import rank_candidates, rank_value
 from ..optimization.fingerprint import layout_fingerprint
 from ..optimization.diversity import topology_signature
 from ..api.errors import (
@@ -119,12 +126,11 @@ logger = logging.getLogger(__name__)
 
 
 def _bay_opens_into_living(candidate: dict) -> bool:
-    """True when a door joins the car bay to the living room."""
+    """True when a door (the front door included) joins the car bay to the living room."""
     types = {r.get("id"): r.get("type") for r in candidate.get("rooms", [])}
-    return any(
-        {types.get(d.get("from_room")), types.get(d.get("to_room"))} == {"parking", "living"}
-        for d in candidate.get("doors", [])
-    )
+    links = [(d.get("from_room"), d.get("to_room")) for d in candidate.get("doors", [])]
+    links += [(e.get("from_room"), e.get("room_id")) for e in candidate.get("entrances", [])]
+    return any({types.get(a), types.get(b)} == {"parking", "living"} for a, b in links)
 
 def _poly_to_coords(poly) -> List[dict]:
     """Convert polygon exterior to list of {x, y} dicts."""
@@ -160,6 +166,7 @@ def _build_room_output(
     built_up_area_sqm: Optional[float] = None,
     super_built_up_area_sqm: Optional[float] = None,
     wall_footprint_area_sqm: Optional[float] = None,
+    variant: str = "",
 ) -> dict:
     """Build a room output dict from a polygon."""
     area_sqm = polygon.area
@@ -184,6 +191,7 @@ def _build_room_output(
     return {
         "id": room_id,
         "type": room_type,
+        "variant": variant or None,
         "area_sqft": round(area_sqft, 2),
         "area_sqm": round(area_sqm, 4),
         "polygon": _poly_to_coords(polygon),
@@ -221,6 +229,7 @@ def _early_gate_check(
     entrance_config: dict,
     facing: str,
     gate_specs: Optional[Dict[str, Dict[str, float]]] = None,
+    variants: Optional[Dict[str, str]] = None,
 ) -> List[dict]:
     """
     STEP 2G: Fast geometry/program gate right after BSP, BEFORE wall extraction,
@@ -252,7 +261,7 @@ def _early_gate_check(
             continue
 
         # Program size check
-        spec = gate_specs.get(rtype)
+        spec = VARIANT_PROGRAM_SPECS.get((variants or {}).get(rid, "")) or gate_specs.get(rtype)
         if spec:
             if poly.area > spec["max"] + 0.15 or poly.area < spec["min"] - 0.15:
                 gate_errors.append({
@@ -369,6 +378,7 @@ def _process_single_candidate(
     # ── Build room data ──────────────────────────────────────────
     room_polygons: Dict[str, Polygon] = {}
     room_types: Dict[str, str] = {}
+    variants: Dict[str, str] = {}          # rooms that are a variant of their type
     room_polygon_list: List[Polygon] = []
 
     for room_id, leaf in room_leaves.items():
@@ -376,6 +386,8 @@ def _process_single_candidate(
             continue
         room_polygons[room_id] = leaf.polygon
         room_types[room_id] = leaf.room.type
+        if leaf.room.variant:
+            variants[room_id] = leaf.room.variant
         room_polygon_list.append(leaf.polygon)
 
     # ── Validate room assignments ────────────────────────────────
@@ -389,15 +401,18 @@ def _process_single_candidate(
     # Build validation output
     validation_warnings = list(extra_warnings or [])
     validation_errors = []
+    type_of = {sp.id: sp.type for sp in specs}
     for omitted in sorted(omitted_ids):
+        kind = type_of.get(omitted, omitted.rsplit("_", 1)[0])
+        if kind == "staircase":
+            validation_warnings.append(_staircase_omitted_warning())
+            continue
+        name = "car parking" if kind == "parking" else kind.replace("_", " ")
         validation_warnings.append({
             "code": "OPTIONAL_ROOM_OMITTED",
             "severity": "warning",
-            "message": (
-                f"'{omitted}' could not be fitted on this plot together with the "
-                "requested rooms and was left out of this layout."
-            ),
-            "details": {"room_id": omitted},
+            "message": f"The {name} does not fit on this plot together with the other rooms and was left out of this layout.",
+            "details": {"room_id": omitted, "room_type": kind},
         })
 
     for v in assignment_validation.violations:
@@ -430,6 +445,7 @@ def _process_single_candidate(
         room_polygons, room_types, envelope_poly,
         assignment_validation, entrance_config, facing,
         gate_specs=scaled_program_specs(spaciousness),
+        variants=variants,
     )
     timings["early_gate_ms"] = (time.perf_counter() - t0) * 1000
 
@@ -578,6 +594,10 @@ def _process_single_candidate(
     t0 = time.perf_counter()
     entrance_room_id = entrance_data.get("room_id") if entrance_data else None
     doors_raw = generate_doors(all_polygons_dict, all_types_dict, entrance_room_id)
+    porch_id = entrance_data.get("from_room") if entrance_data else None
+    if porch_id:
+        # The front door is the way from the parking into that room: no second door beside it.
+        doors_raw[:] = [d for d in doors_raw if {d.get("from_room"), d.get("to_room")} != {porch_id, entrance_room_id}]
     for d in doors_raw:
         d["wall_id"] = _find_wall_id(d["position"])
     if getattr(doors_raw, "unreachable_rooms", None):
@@ -592,7 +612,7 @@ def _process_single_candidate(
 
     # ── Parking ──────────────────────────────────────────────────
     parking_entities = generate_parking_entities(
-        room_polygons, room_types, envelope_poly, access, "front",
+        room_polygons, room_types, envelope_poly, access, "front", variants,
     )
 
     # Exterior shutter doors for parking entities
@@ -606,7 +626,8 @@ def _process_single_candidate(
                     road_side="front",
                     facing=access,
                     room_id=p["room_id"],
-                    door_id=f"D{len(doors_raw) + 1:03d}",
+                    door_id=f"D{max([int(d['id'][1:]) for d in doors_raw if d['id'][1:].isdigit()], default=0) + 1:03d}",
+                    variant=variants.get(p["room_id"], ""),
                 )
                 if shutter_door is not None:
                     shutter_door["wall_id"] = _find_wall_id(shutter_door["position"])
@@ -641,8 +662,10 @@ def _process_single_candidate(
 
     # ── Circulation ──────────────────────────────────────────────
     t0 = time.perf_counter()
+    # Every way between two spaces, the front door out of a parking space included.
+    links = [*doors_raw, {"from_room": porch_id, "to_room": entrance_room_id}] if porch_id else doors_raw
     graph = build_adjacency_graph(
-        room_polygons, doors_raw, entrance_data,
+        room_polygons, links, entrance_data,
         corridors=corridors_data,
         corridor_polygons=corridor_polys,
     )
@@ -722,6 +745,7 @@ def _process_single_candidate(
             _build_room_output(
                 room_id, leaf.room.type, zone, leaf.polygon,
                 envelope_poly,
+                variant=leaf.room.variant,
                 has_window=has_win,
                 has_ventilation=has_vent,
                 mechanical_ventilation=mech_vent,
@@ -1052,6 +1076,7 @@ def _process_single_candidate(
     floors = {rid: info.get("carpet_polygon") for rid, info in carpet_accounting["per_room"].items()}
     furniture, missing_furniture = furnish(
         floors, room_types, walls_raw, doors_raw, windows_raw, entrances_output,
+        [rid for rid, variant in variants.items() if variant == TWO_WHEELER],
     )
     cand_obj["furniture"] = furniture
     for item in missing_furniture:
@@ -1117,7 +1142,8 @@ def _process_single_candidate(
         circulation_data={**circulation_data, "circulation_breakdown": circulation_breakdown},
         validation_warnings=validation_warnings,
         validation_errors=validation_errors,
-        doors=doors_raw,
+        doors=links,
+        variants=variants,
         corridors=corridors_data,
         corridor_polygons=corridor_polys,
         audit_compliance=audit_res["constraint_compliance"],
@@ -1166,7 +1192,13 @@ def _degrade_requirements(room_reqs: List[dict], inner_polygon: Polygon, keep_di
 _EXTRA_ROOM_TYPES = ("study", "foyer", "utility", "store", "pooja", "verandah")
 _BEDROOM_TYPES = ("bedroom", "master_bedroom")
 _TOILET_TYPES = ("toilet", "bathroom")
-RETRY_TIME_LIMIT_S = 35.0       # stop trying smaller programmes after this long
+MAX_REARRANGED_TRIED = 5         # arrangements completed and audited per plan when options are missing
+MAX_REARRANGED_SCORE_LOSS = 0.06 # an option may not be much worse than the plan it comes from
+# A request must answer before it runs into its time limit, however slow the computer is.
+# On an ordinary one none of these is reached.
+SEARCH_TIME_LIMIT_S = 0.5 * REQUEST_TIMEOUT_S     # the search ends with the plans it has
+RETRY_TIME_LIMIT_S = 0.6 * REQUEST_TIMEOUT_S      # stop trying smaller programmes
+FINISH_TIME_LIMIT_S = 0.7 * REQUEST_TIMEOUT_S     # one sound layout is enough
 RETRY_PLOT_BUDGET_S = 1.0       # the same for the plot-filling planner
 RETRY_PLANNING_BUDGET_S = 2.0   # planner effort per variation for each smaller programme
 
@@ -1244,6 +1276,65 @@ def _ladder_with_stairs(ladder: List[List[dict]], staircase: bool) -> List[Tuple
 
 def _lacks_essentials(candidate: dict) -> bool:
     return any(w.get("code") == "FURNITURE_DOES_NOT_FIT" for w in candidate["validation"]["warnings"])
+
+
+def _with_more_options(
+    ranked: List[dict],
+    others: List[dict],
+    wanted: int,
+    sources: Mapping[str, Tuple[dict, List[RoomSpec], dict]],
+    process: Callable[[dict, str, List[RoomSpec], dict], Optional[dict]],
+    inner_polygon: Polygon,
+    access: str,
+    entrance_width: float,
+    until: float,
+) -> List[dict]:
+    """Fill the list up to ``wanted`` with plot-shaped houses that look different.
+
+    First with other arrangements of the plans in the list, which must be as sound as the
+    plan they come from and not much worse.  Then with ``others``, finished layouts the
+    ranking left out because their rooms are connected in the same way: a mirrored house
+    is a weaker choice than another arrangement, but better than a missing option.
+    ``until`` (a ``time.perf_counter`` value) ends the search for more.
+    """
+    def ground(candidate: dict) -> Dict[str, Polygon]:
+        return ground_by_use((r["type"], Polygon([(p["x"], p["y"]) for p in r["polygon"]])) for r in candidate["rooms"])
+
+    out = list(ranked)
+    shown = [ground(c) for c in out]
+    good_enough = max(c["score"]["overall"] for c in ranked) - MAX_REARRANGED_SCORE_LOSS
+    for source in list(out):
+        if len(out) >= wanted:
+            break
+        raw, specs, preferences = sources[source["id"]]
+        tried = 0
+        for other in rearranged(raw, inner_polygon, access, entrance_width, bool(preferences.get("vastu"))):
+            if len(out) >= wanted or tried >= MAX_REARRANGED_TRIED or time.perf_counter() > until:
+                break
+            use = ground_by_use((leaf.room.type, leaf.polygon) for leaf in other["room_leaves"].values())
+            if any(visible_change(use, seen) < MIN_VISIBLE_CHANGE for seen in shown):
+                continue
+            tried += 1
+            candidate = process(other, f"{source['id']}_alt{tried}", specs, preferences)
+            if candidate is None or not candidate["validation"]["valid"] or _lacks_essentials(candidate):
+                continue
+            if _bay_opens_into_living(source) and not _bay_opens_into_living(candidate):
+                continue
+            if candidate["score"]["overall"] < source["score"]["overall"] - MAX_REARRANGED_SCORE_LOSS:
+                continue
+            out.append(candidate)
+            shown.append(use)
+    listed = {c["id"] for c in ranked}
+    for candidate in sorted(others, key=rank_value, reverse=True):
+        if len(out) >= wanted:
+            break
+        if candidate["id"] in listed or candidate["score"]["overall"] < good_enough:
+            continue
+        use = ground(candidate)
+        if all(visible_change(use, seen) >= MIN_VISIBLE_CHANGE for seen in shown):
+            out.append(candidate)
+            shown.append(use)
+    return sorted(out, key=rank_value, reverse=True)
 
 
 def _staircase_omitted_warning() -> dict:
@@ -1341,6 +1432,80 @@ def expand_requirements(requirements: List[RoomRequirement]) -> List[dict]:
     return out
 
 
+def _combine_living_dining(requirements: List[dict]) -> List[dict]:
+    """One living-and-dining room instead of the two, somewhat smaller than both together."""
+    living = next((r for r in requirements if r["type"].lower() == "living"), None)
+    dining = next((r for r in requirements if r["type"].lower() == "dining"), None)
+    if living is None or dining is None:
+        return requirements
+    sizes = VARIANT_PROGRAM_SPECS[LIVING_DINING]
+    area = living["min_area_sqm"] + 0.5 * dining["min_area_sqm"]
+    combined = {
+        **living, "variant": LIVING_DINING,
+        "min_area_sqm": min(max(area, sizes["min"]), sizes["preferred_max"]),
+    }
+    return [combined if r is living else r for r in requirements if r is not dining]
+
+
+# Land a programme needs beyond the smallest size of its rooms (walls, ways through).
+_LEAST_LAND_PER_ROOM_AREA = 1.1
+
+
+def _could_fit(specs: List[RoomSpec], land_sqm: float) -> bool:
+    """False when not even the smallest rooms fit (the stair to the roof may be left out)."""
+    return _LEAST_LAND_PER_ROOM_AREA * sum(s.min_area_sqm for s in specs if s.type != "staircase") <= land_sqm
+
+
+def _with_two_wheeler_space(specs: List[RoomSpec]) -> List[RoomSpec]:
+    """The same programme with the car bay replaced by a space for motorcycles."""
+    sizes = VARIANT_PROGRAM_SPECS[TWO_WHEELER]
+    return [
+        replace(
+            s, variant=TWO_WHEELER, min_area_sqm=sizes["min"], max_area_sqm=sizes["max"],
+            min_width_m=sizes["min_width"], min_length_m=sizes["min_width"],
+        ) if s.type == "parking" else s
+        for s in specs
+    ]
+
+
+# What it weighs that something asked for is not in a plan (or only in part).
+_SHORTFALL_COST: Dict[str, float] = {
+    "parking": 8.0, "staircase": 3.5, "study": 3.0, "pooja": 2.6, "foyer": 2.2, "utility": 2.2, "store": 2.0, "verandah": 2.0,
+}
+_SHORTFALL_ROOM = 10.0             # a bedroom, toilet, kitchen ...
+_SHORTFALL_TWO_WHEELER = 3.0       # a space for motorcycles where a car was asked for
+_SHORTFALL_COMBINED = 0.5          # two rooms asked for, one given: only when it buys something
+
+
+def _shortfall(candidates: List[dict], asked: Dict[str, int], parking: bool, stairs: bool) -> float:
+    """What the best valid plan lacks of the request (infinite without a valid plan)."""
+    best = math.inf
+    for candidate in candidates:
+        if not candidate.get("validation", {}).get("valid", True):
+            continue
+        rooms = candidate.get("rooms", [])
+        added = set(candidate.get("added_rooms", []))
+        given: Dict[str, int] = {}
+        for room in (r for r in rooms if r.get("id") not in added):
+            kind = "bedroom" if room["type"] == "master_bedroom" else room["type"]
+            given[kind] = given.get(kind, 0) + 1
+        cost = 0.0
+        if any(r.get("variant") == LIVING_DINING for r in rooms) and asked.get("dining"):
+            given["dining"] = given.get("dining", 0) + 1
+            cost += _SHORTFALL_COMBINED
+        for kind, count in asked.items():
+            cost += _SHORTFALL_COST.get(kind, _SHORTFALL_ROOM) * max(0, count - given.get(kind, 0))
+        if parking:
+            if not candidate.get("parking"):
+                cost += _SHORTFALL_COST["parking"]
+            elif all(r.get("variant") == TWO_WHEELER for r in rooms if r["type"] == "parking"):
+                cost += _SHORTFALL_TWO_WHEELER
+        if stairs and "staircase" not in given:
+            cost += _SHORTFALL_COST["staircase"]
+        best = min(best, cost)
+    return best
+
+
 def clamp_entrance(entrance: EntranceInput) -> Tuple[dict, List[dict]]:
     """A main entrance is a door, not a gate: clamp absurd requested widths."""
     config = entrance.model_dump()
@@ -1422,7 +1587,17 @@ def generate_layout_response(
         inner_polygon.area,
         bool(preferences.get("parking")),
     )
+    if preferences.get("living_dining") == "combined":
+        room_reqs_expanded = _combine_living_dining(room_reqs_expanded)
     specs = build_room_specs(room_reqs_expanded, preferences)
+    # What was asked for, before anything is given up to make it fit.
+    asked_reqs, asked_preferences = list(room_reqs_expanded), dict(preferences)
+    asked_parking = bool(preferences.get("parking")) or any(sp.type == "parking" for sp in specs)
+    asked_counts: Dict[str, int] = {}
+    for sp in specs:
+        if sp.type not in ("parking", "staircase"):
+            kind = "bedroom" if sp.type == "master_bedroom" else sp.type
+            asked_counts[kind] = asked_counts.get(kind, 0) + 1
 
     # ── 5. Check feasibility (+ Graceful Degradation for small plots) ──
     response_warnings: List[dict] = []
@@ -1473,14 +1648,39 @@ def generate_layout_response(
     response_warnings += entrance_warnings
 
     # ── 6/7. Generate and process candidates ─────────────────────
-    def _run_attempt(attempt_specs: List[RoomSpec], attempt_prefs: dict, budget_s: float = PLANNING_BUDGET_S, fallback: bool = True, planner: str = PRIMARY_STRATEGY) -> List[dict]:
+    access = access_facing(request.plot.facing, entrance_config.get("side", "front"))
+    sources: Dict[str, Tuple[dict, List[RoomSpec], dict]] = {}      # what every candidate was made from
+
+    def _process(raw: dict, candidate_id: str, attempt_specs: List[RoomSpec], attempt_prefs: dict) -> Optional[dict]:
+        sources[candidate_id] = (raw, attempt_specs, attempt_prefs)
+        try:
+            return _process_single_candidate(
+                candidate_result=raw,
+                specs=attempt_specs,
+                plot_polygon=plot_polygon,
+                inner_polygon=inner_polygon,
+                entrance_config=entrance_config,
+                facing=request.plot.facing,
+                road_side=request.plot.road_side,
+                preferences=attempt_prefs,
+                candidate_id=candidate_id,
+                extra_warnings=response_warnings,
+            )
+        except Exception as exc:
+            logger.warning("Candidate %s processing failed: %s", candidate_id, exc)
+            return None
+
+    def _run_attempt(
+        attempt_specs: List[RoomSpec], attempt_prefs: dict, budget_s: float = PLANNING_BUDGET_S, fallback: bool = True,
+        planner: str = PRIMARY_STRATEGY, rescue: bool = False,
+    ) -> List[dict]:
         t_gen = time.perf_counter()
         raw_candidates = generate_candidates(
             inner_polygon=inner_polygon,
             specs=attempt_specs,
             candidate_count=request.candidate_count,
             seed=request.seed,
-            facing=access_facing(request.plot.facing, entrance_config.get("side", "front")),
+            facing=access,
             road_side="front",
             entrance_width=float(entrance_config["width"]),
             planning_budget_s=budget_s,
@@ -1489,28 +1689,20 @@ def generate_layout_response(
             # "auto" lets the plot-filling planner grow rooms until the plot is used
             spaciousness="fill" if auto_sizes else attempt_prefs.get("spaciousness", "standard"),
             vastu=bool(attempt_prefs.get("vastu")),
+            deadline=total_start + SEARCH_TIME_LIMIT_S,
+            rescue=rescue,
         )
         timings["bsp_generation_ms"] = timings.get("bsp_generation_ms", 0.0) + (time.perf_counter() - t_gen) * 1000
 
         t_proc = time.perf_counter()
         processed: List[dict] = []
         for idx, raw in enumerate(raw_candidates):
+            if time.perf_counter() - total_start > FINISH_TIME_LIMIT_S and _any_valid(processed):
+                break
             candidate_id = f"{layout_id}_{'p' if planner == PLOT_STRATEGY else 'c'}{idx}"
-            try:
-                processed.append(_process_single_candidate(
-                    candidate_result=raw,
-                    specs=attempt_specs,
-                    plot_polygon=plot_polygon,
-                    inner_polygon=inner_polygon,
-                    entrance_config=entrance_config,
-                    facing=request.plot.facing,
-                    road_side=request.plot.road_side,
-                    preferences=attempt_prefs,
-                    candidate_id=candidate_id,
-                    extra_warnings=response_warnings,
-                ))
-            except Exception as exc:
-                logger.warning("Candidate %d processing failed: %s", idx, exc)
+            candidate = _process(raw, candidate_id, attempt_specs, attempt_prefs)
+            if candidate is not None:
+                processed.append(candidate)
         timings["architectural_elements_ms"] = timings.get("architectural_elements_ms", 0.0) + (time.perf_counter() - t_proc) * 1000
         return processed
 
@@ -1522,17 +1714,17 @@ def generate_layout_response(
         valid = [c for c in items if c.get("validation", {}).get("valid", True)]
         return bool(valid) and (not preferences.get("parking") or any(c.get("parking") for c in valid))
 
-    # The house should take the shape of the plot.  A rectangular house inside the plot
-    # is only planned when that gives too few layouts (or none with the car bay).
+    # The house should take the shape of the plot.  A rectangular house inside the plot is
+    # only planned when no layout does (or none with the car bay); one or two layouts are
+    # filled up with other arrangements of the same house further down.
     plot_candidates = _run_attempt(specs, preferences, planner=PLOT_STRATEGY)
     good = [
         c for c in plot_candidates
         if c["validation"]["valid"] and (c.get("parking") or not preferences.get("parking"))
     ]
-    enough = len({c.get("topology_signature") for c in good}) >= min(2, request.candidate_count)
-    processed_candidates = [] if enough else _run_attempt(specs, preferences)
+    processed_candidates = [] if good else _run_attempt(specs, preferences)
 
-    if not enough and auto_sizes and preferences["spaciousness"] == "generous" and not _serves_request(processed_candidates):
+    if not good and auto_sizes and preferences["spaciousness"] == "generous" and not _serves_request(processed_candidates):
         # Bigger rooms were our choice, not the user's: they must not cost a plan or the car bay.
         standard_prefs = {**preferences, "spaciousness": "standard"}
         standard_specs = build_room_specs(room_reqs_expanded, standard_prefs)
@@ -1577,6 +1769,72 @@ def generate_layout_response(
                     })
                 break
 
+    # ── Nothing asked for should go missing ──────────────────────
+    # Before a plan goes without the car bay or a room: living and dining as one room,
+    # then a space for motorcycles where no car fits.
+    wants_stairs = bool(asked_preferences.get("staircase"))
+    lacking = _shortfall(processed_candidates, asked_counts, asked_parking, wants_stairs)
+    if 0.0 < lacking:
+        may_combine = preferences.get("living_dining", "auto") == "auto"
+        full_specs = build_room_specs(asked_reqs, asked_preferences)
+        combined_reqs = _combine_living_dining(asked_reqs) if may_combine else asked_reqs
+        combined_specs = build_room_specs(combined_reqs, asked_preferences) if combined_reqs != asked_reqs else []
+        attempts = [combined_specs] if combined_specs else []
+        if asked_parking:
+            attempts += [_with_two_wheeler_space(s) for s in (full_specs, combined_specs) if s]
+            # A smaller programme was planned (the full one does not fit): it gets parking too.
+            bays = [sp for sp in full_specs if sp.type == "parking"]
+            planned = [sp for sp in specs if sp.type != "parking"]
+            if {sp.id for sp in planned} != {sp.id for sp in full_specs if sp.type != "parking"}:
+                attempts.insert(0, _with_two_wheeler_space(planned + bays))
+        attempts = [a for a in attempts if _could_fit(a, inner_polygon.area)]
+        # warnings about giving things up are set again only if no attempt does better
+        given_up = [w for w in response_warnings if w.get("code") in ("PROGRAM_DEGRADED", "STAIRCASE_OMITTED")]
+        response_warnings[:] = [w for w in response_warnings if w not in given_up]
+        best: Optional[Tuple[List[dict], List[RoomSpec]]] = None
+        for attempt_specs in attempts:
+            if time.perf_counter() - total_start > SEARCH_TIME_LIMIT_S:
+                break
+            two_wheeler = any(sp.variant == TWO_WHEELER for sp in attempt_specs)
+            if lacking <= (_SHORTFALL_TWO_WHEELER if two_wheeler else _SHORTFALL_COMBINED):
+                continue                        # nothing this attempt could improve
+            retry = _run_attempt(attempt_specs, asked_preferences, planner=PLOT_STRATEGY, rescue=True)
+            found = _shortfall(retry, asked_counts, asked_parking, wants_stairs)
+            if found < lacking - 1e-9:
+                lacking, best = found, (retry, attempt_specs)
+        if best is None:
+            response_warnings += given_up
+        else:
+            processed_candidates, specs = best
+            preferences = asked_preferences
+            notes = []
+            if asked_counts.get("dining") and any(sp.variant == LIVING_DINING for sp in specs) and combined_specs:
+                notes.append({
+                    "code": "LIVING_DINING_COMBINED", "severity": "warning",
+                    "message": "Living and dining are planned as one room, so that the rest of your request fits.",
+                    "details": {"room_type": "living"},
+                })
+            if any(sp.variant == TWO_WHEELER for sp in specs):
+                notes.append({
+                    "code": "TWO_WHEELER_PARKING", "severity": "warning",
+                    "message": "A car does not fit on this plot together with these rooms; a space for two-wheelers is planned instead.",
+                    "details": {"room_type": "parking"},
+                })
+            # A rescued plan of a smaller programme still does without some rooms: say so.
+            planned_ids = {sp.id for sp in specs}
+            still_without = {
+                sp.type for sp in full_specs
+                if sp.id not in planned_ids and sp.type != "parking" and not (sp.type == "dining" and combined_specs)
+            }
+            notes += [
+                w for w in given_up
+                if (w["code"] == "STAIRCASE_OMITTED" and "staircase" in still_without)
+                or (w["code"] == "PROGRAM_DEGRADED" and still_without - {"staircase"})
+            ]
+            response_warnings += notes
+            for candidate in processed_candidates:
+                candidate["validation"]["warnings"] += notes
+
     if not processed_candidates:
         raise LayoutInfeasibleError(
             "All layout candidates failed processing",
@@ -1607,20 +1865,25 @@ def generate_layout_response(
             candidates_to_rank = with_parking
             # ...and the car bay should open straight into the living room.
             living_bay = [c for c in with_parking if _bay_opens_into_living(c)]
-            if len(living_bay) >= 2:
+            if living_bay:
                 candidates_to_rank = living_bay
     # A house with a bed, a car and a stair that all fit is better than any without.
     usable = [c for c in candidates_to_rank if not _lacks_essentials(c)]
     if usable:
         candidates_to_rank = usable
-    # Layouts that take the plot's shape come first, rectangular houses fill up the list.
+    # Layouts that take the plot's shape; rectangular houses only when there are none.
     filling = [c for c in candidates_to_rank if c.get("strategy") == PLOT_STRATEGY]
-    others = [c for c in candidates_to_rank if c.get("strategy") != PLOT_STRATEGY]
-    ranked = rank_candidates(filling, target_count=request.candidate_count) if filling else []
-    shown = {c.get("topology_signature") for c in ranked}
-    others = [c for c in others if c.get("topology_signature") not in shown]      # nothing the user already sees
-    if len(ranked) < request.candidate_count and others:
-        ranked += rank_candidates(others, target_count=request.candidate_count)[: request.candidate_count - len(ranked)]
+    if filling:
+        ranked = rank_candidates(filling, target_count=request.candidate_count)
+        if len(ranked) < request.candidate_count:
+            t_more = time.perf_counter()
+            ranked = _with_more_options(
+                ranked, filling, request.candidate_count, sources, _process, inner_polygon, access, float(entrance_config["width"]),
+                total_start + FINISH_TIME_LIMIT_S,
+            )
+            timings["rearranging_ms"] = (time.perf_counter() - t_more) * 1000
+    else:
+        ranked = rank_candidates(candidates_to_rank, target_count=request.candidate_count)
     for position, cand in enumerate(ranked, start=1):
         cand["rank"] = position
     if len(ranked) < min(3, request.candidate_count):
@@ -1632,7 +1895,6 @@ def generate_layout_response(
                 f"({len(valid_candidates)} valid candidate(s) before de-duplication)."
             ),
         })
-    access = access_facing(request.plot.facing, entrance_config.get("side", "front"))
     for cand in ranked:
         attach_movable_walls(cand, inner_polygon, access)
     best_id = ranked[0]["id"]

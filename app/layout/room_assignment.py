@@ -11,11 +11,13 @@ import logging
 from typing import List, Dict, Tuple, Optional
 from dataclasses import dataclass, field
 
+import shapely
 from shapely.geometry import Polygon
 
 from ..config import SQ_M_TO_SQ_FT
 from ..geometry.polygon_utils import aspect_ratio, min_dimension, max_dimension, min_polygon_internal_angle, repair_polygon, clip_acute_corners
 from .bsp import RoomSpec, BSPNode
+from .constraints import GRID_M
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +198,7 @@ def validate_room_assignment(
         # 2e. Containment check
         if not inner_polygon.contains(poly):
             # Check how much is outside
-            outside = poly.difference(inner_polygon)
+            outside = shapely.difference(poly, inner_polygon, grid_size=GRID_M)
             if not outside.is_empty and outside.area > poly.area * 0.05:
                 v = ConstraintViolation(
                     room_id=room_id, room_type=spec.type,
@@ -224,7 +226,7 @@ def validate_room_assignment(
             if not poly_a.intersects(poly_b):
                 continue
 
-            intersection = poly_a.intersection(poly_b)
+            intersection = shapely.intersection(poly_a, poly_b, grid_size=GRID_M)
             if intersection.is_empty:
                 continue
 

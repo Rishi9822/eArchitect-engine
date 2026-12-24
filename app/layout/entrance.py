@@ -21,6 +21,7 @@ from shapely.ops import linemerge
 
 from ..config import MAIN_ENTRANCE_WIDTH_M, ZONE_MAP
 from ..geometry.polygon_utils import polygon_edges, line_bearing
+from .doors import _find_shared_wall
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,14 @@ MIN_FOCUSED_ROAD_LENGTH_M = 3.0
 # Door placed next to the car bay: gap to the bay and the wall kept free for a window.
 ENTRANCE_PARKING_CLEARANCE_M = 0.5
 MIN_WINDOW_RUN_M = 1.2
+
+# The front door out of a car porch or bike space: the narrowest that still is a front door,
+# the wall kept on each side of it, and how far into the porch it stands when there is room.
+MIN_PORCH_DOOR_M = 0.9
+PORCH_DOOR_END_M = 0.31
+PORCH_DOOR_INSET_M = 0.5
+PORCH_ROOM_TYPES = ("foyer", "living", "lobby")
+MIN_PORCH_ROAD_M = 1.0
 
 _COMPASS_BEARING = {"north": 0.0, "east": 90.0, "south": 180.0, "west": 270.0}
 _SIDE_OFFSET = {"front": 0.0, "right": 90.0, "back": 180.0, "left": 270.0}
@@ -381,6 +390,63 @@ def find_entrance_wall(
     }
 
 
+def _entrance_from_parking(
+    road_boundary: LineString,
+    room_polygons: Dict[str, Polygon],
+    room_types: Dict[str, str],
+    side: str,
+    entrance_width: float,
+) -> Optional[dict]:
+    """
+    The front door in the wall between a parking space and the foyer or living room,
+    so that one parks, steps to the door and is inside: road, porch, living room.
+
+    Returns ``None`` when no parking space that reaches the road shares a wall wide
+    enough for the door with such a room.
+    """
+    options = []
+    for bay_id, bay in room_polygons.items():
+        if room_types.get(bay_id) != "parking" or bay.is_empty or _shared_road_length(bay, road_boundary) < MIN_PORCH_ROAD_M:
+            continue
+        for room_id, poly in room_polygons.items():
+            rtype = room_types.get(room_id, "")
+            if rtype not in PORCH_ROOM_TYPES or poly.is_empty:
+                continue
+            shared = _find_shared_wall(poly, bay)
+            if shared is None:
+                continue
+            # the longest straight piece of what the two have in common
+            a, b = max(zip(shared.coords, list(shared.coords)[1:]), key=lambda ends: math.dist(*ends))
+            if math.dist(a, b) < MIN_PORCH_DOOR_M + 2 * PORCH_DOOR_END_M:
+                continue
+            options.append((ENTRANCE_ROOM_PRIORITY[rtype], -round(math.dist(a, b), 3), room_id, bay_id, a, b))
+    if not options:
+        return None
+
+    _, _, room_id, bay_id, a, b = min(options)
+    length = math.dist(a, b)
+    width = min(entrance_width, math.floor((length - 2 * PORCH_DOOR_END_M) * 100.0) / 100.0)
+    if road_boundary.distance(ShapelyPoint(b)) < road_boundary.distance(ShapelyPoint(a)):
+        a, b = b, a                                   # measure from the end at the road
+    centre = min(PORCH_DOOR_INSET_M, (length - width) / 2.0) + width / 2.0
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    x, y = a[0] + ux * centre, a[1] + uy * centre
+    nx, ny = -uy, ux                                  # out of the house, into the porch
+    if not room_polygons[bay_id].contains(ShapelyPoint(x + 0.05 * nx, y + 0.05 * ny)):
+        nx, ny = -nx, -ny
+    return {
+        "id": "ENT001",
+        "type": "main",
+        "side": side,
+        "position": {"x": round(x, 4), "y": round(y, 4)},
+        "width": round(width, 2),
+        "wall_id": None,  # Will be resolved after wall extraction
+        "room_id": room_id,
+        "from_room": bay_id,
+        "direction": f"{math.degrees(math.atan2(nx, ny)) % 360:.0f}deg",
+    }
+
+
 def generate_entrance(
     inner_polygon: Polygon,
     room_polygons: Dict[str, Polygon],
@@ -409,6 +475,12 @@ def generate_entrance(
         poly for rid, poly in room_polygons.items()
         if room_types.get(rid, "") == "parking" and not poly.is_empty
     ]
+    if parking:
+        road_boundary = _road_side_boundary(inner_polygon, side, facing)
+        if road_boundary is not None:
+            porch = _entrance_from_parking(road_boundary, room_polygons, room_types, side, width)
+            if porch is not None:
+                return porch
     result = find_entrance_wall(
         inner_polygon, room_polygons, room_types,
         side, facing, width, parking_polygons=parking,

@@ -106,6 +106,13 @@ class PreferencesInput(BaseModel):
         True, description="Plan a staircase to the roof (also for a ground-floor-only house)",
     )
     vastu: bool = Field(False, description="Prefer plans whose rooms stand in their Vastu directions")
+    living_dining: Literal["auto", "combined", "separate"] = Field(
+        "auto",
+        description=(
+            "'combined' plans living and dining as one room; 'auto' does that only when "
+            "something asked for would not fit otherwise"
+        ),
+    )
     spaciousness: Literal["auto", "standard", "generous"] = Field(
         "auto",
         description=(

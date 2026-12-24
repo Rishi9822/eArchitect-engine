@@ -32,17 +32,22 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 from ...config import (
+    DOOR_PARTNERS,
+    BAY_CLEAR_SIZE_M,
     PARKING_FIXED_LENGTH_M,
     PARKING_FIXED_WIDTH_M,
     ROOM_PROGRAM_SPECS,
+    SIZE_CEILING_SQM,
     SPACIOUSNESS_FACTORS,
     ENLARGEABLE_ROOM_TYPES,
+    TWO_WHEELER,
+    VARIANT_PROGRAM_SPECS,
 )
 from ...geometry.normalization import ensure_valid
 from ...geometry.polygon_utils import aspect_ratio, contains_circle, min_dimension
 from ..adjacency_rules import evaluate_adjacency
 from ..bsp import BSPNode, RoomSpec
-from ..frame import road_frame, to_uv, to_xy
+from ..frame import Frame, road_frame, to_uv, to_xy
 from ..stairs import MIN_STAIR_OPENING_WALL_M, STAIR_ROOM_LENGTH_M, STAIR_ROOM_WIDTH_M
 from ..vastu import vastu_score
 from .architect import (
@@ -97,7 +102,10 @@ MIN_GARDEN_DEPTH_M = 1.5
 ROWS_DEPTHS_M = (12.4, 11.2)      # depth of a house of two rows of rooms
 MIN_TIP_M = 3.0                   # an end of the plot narrower than this holds no room
 MIN_TIP_AREA_M2 = 0.8
-MAX_BAY_AREA_M2 = 19.8            # audit: 20
+MAX_BAY_AREA_M2 = 31.8            # audit: 32
+# A car bay may have any outline as long as a car drives straight in from the road.
+BAY_CLEAR_WIDTH_M, BAY_CLEAR_LENGTH_M = BAY_CLEAR_SIZE_M[""]
+TWO_WHEELER_BAY_M = (1.8, 2.6)    # width and depth the arrangements start a two-wheeler space with
 BAND_DEPTHS_M = (5.55, 6.4)       # front row exactly as deep as the car bay in it needs
 MAX_DEEP_ARRANGEMENTS = 6
 MAX_DEEP_FRONTAGE_M = 12.0        # the "deep" arrangement is for narrow plots only
@@ -449,19 +457,23 @@ class _Sizer:
         self.behind_bay = frozenset(f"store_by_{rid}" for rid in bays)
 
     def leaf(self, spec: RoomSpec) -> Leaf:
-        program = ROOM_PROGRAM_SPECS.get(spec.type, {"min": spec.min_area_sqm, "preferred_min": spec.min_area_sqm, "preferred_max": spec.min_area_sqm * 1.3, "max": spec.min_area_sqm * 1.6})
-        factor = self.factor if spec.type in ENLARGEABLE_ROOM_TYPES else 1.0
+        program = VARIANT_PROGRAM_SPECS.get(spec.variant) or ROOM_PROGRAM_SPECS.get(spec.type, {"min": spec.min_area_sqm, "preferred_min": spec.min_area_sqm, "preferred_max": spec.min_area_sqm * 1.3, "max": spec.min_area_sqm * 1.6})
+        factor = self.factor if spec.type in ENLARGEABLE_ROOM_TYPES and not spec.variant else 1.0
         if spec.type == "parking":
-            return Leaf(spec, lo=15.5, pref=16.5, hi=19.8, fixed={"u": PARKING_FIXED_WIDTH_M, "v": PARKING_FIXED_LENGTH_M})
+            if spec.variant == TWO_WHEELER:
+                width, length = TWO_WHEELER_BAY_M
+                return Leaf(spec, lo=program["min"] + 0.1, pref=width * length, hi=program["max"] - 0.1, fixed={"u": width, "v": length})
+            return Leaf(spec, lo=15.2, pref=18.0, hi=MAX_BAY_AREA_M2, fixed={"u": PARKING_FIXED_WIDTH_M, "v": PARKING_FIXED_LENGTH_M})
         if spec.type in TOILETS:
-            return Leaf(spec, lo=3.5, pref=3.75, hi=4.9 if spec.id in self.attached else 3.95)
+            return Leaf(spec, lo=3.5, pref=3.9, hi=5.9)
         hi = program["max"] * factor - 0.05
         if spec.id == GARDEN_SITOUT_ID:
             hi = MAX_SITOUT_AREA_M2
         if "_by_" in spec.id and spec.type in ("store", "utility"):
             hi = MAX_STORE_AREA_M2 if spec.id not in self.behind_bay else MAX_BEHIND_BAY_M2
         lo = min(max(spec.min_area_sqm, program["min"]), hi)
-        pref = min(max(0.5 * (program["preferred_min"] + program["preferred_max"]), lo), hi)
+        pref = 0.5 * (program["preferred_min"] + program["preferred_max"])
+        pref = min(max(min(pref, SIZE_CEILING_SQM.get(spec.type, pref)), lo), hi)
         return Leaf(spec, lo=lo, pref=pref, hi=hi)
 
 
@@ -534,9 +546,9 @@ def _bay_column(prog: _Program, style: _Style, sizer: _Sizer) -> List[Node]:
         return []
     bay = sizer.leaf(prog.parking[0])
     if not style.deep_bay:
-        return [replace(bay, fixed={"u": PARKING_FIXED_WIDTH_M})]
+        return [replace(bay, fixed={"u": bay.fixed["u"]})]
     behind = sizer.leaf(prog.stairs[0] if style.stairs == "bay" else _side_spec("store", prog.parking[0].id))
-    return [Split("v", [replace(bay, fixed={"v": PARKING_FIXED_LENGTH_M}), behind], fixed={"u": PARKING_FIXED_WIDTH_M})]
+    return [Split("v", [replace(bay, fixed={"v": bay.fixed["v"]}), behind], fixed={"u": bay.fixed["u"]})]
 
 
 def _winged(cells: List[List[RoomSpec]]) -> Optional[List[List[RoomSpec]]]:
@@ -779,6 +791,24 @@ def _least_width(cell: _Cell) -> float:
     return max(_MIN_CLEAR.get(kind, 1.0), max(u1 - u0, v1 - v0) / longest)
 
 
+def bay_size(spec: RoomSpec) -> Tuple[float, float]:
+    """Clear width and depth the vehicle of a parking space needs."""
+    return BAY_CLEAR_SIZE_M[spec.variant if spec.type == "parking" else ""]
+
+
+def clear_way_in(cell: _Cell) -> float:
+    """Width of the straight strip of a parking space, one vehicle deep, that opens onto the road."""
+    width, length = bay_size(cell.spec)
+    u0, v0, u1, v1 = cell.poly.bounds
+    if v1 - v0 < length:
+        return min(width - 0.05, (v1 - v0) / length * (u1 - u0))
+    front = cell.poly.strip("v", v0 - 1.0, v0 + length)
+    if front is None:
+        return 0.0
+    road = max((hi - lo for v, lo, hi, faces in cell.along_u if faces and abs(v - v0) < 1e-5), default=0.0)
+    return min(road, _clear_edge(front, "right") - _clear_edge(front, "left"))
+
+
 def _shape_problem(cell: _Cell, leaf_range: Tuple[float, float]) -> Optional[str]:
     """Why a room's outline is unusable (``None`` when it is fine)."""
     kind, area = cell.spec.type, cell.poly.area
@@ -795,10 +825,9 @@ def _shape_problem(cell: _Cell, leaf_range: Tuple[float, float]) -> Optional[str
     if min(u1 - u0, v1 - v0) < _least_width(cell):
         return "narrow"
     if kind == "parking":
-        # a full car length and width, straight in from the road
-        if area > MAX_BAY_AREA_M2:
+        if area > (VARIANT_PROGRAM_SPECS[TWO_WHEELER]["max"] if cell.spec.variant == TWO_WHEELER else MAX_BAY_AREA_M2):
             return "area"
-        return None if area > 0.985 * (u1 - u0) * (v1 - v0) and v1 - v0 >= 5.05 else "corner"
+        return None if clear_way_in(cell) >= bay_size(cell.spec)[0] else "corner"
     if living_space:
         if area < MIN_RECTANGULARITY * (u1 - u0) * (v1 - v0) or len(cell.slanted) > MAX_ROOM_OBLIQUE_WALLS:
             return "corner"
@@ -901,7 +930,7 @@ def _rule_problem(cells: Dict[str, _Cell], prog: _Program) -> Optional[str]:
     through = {"living", "dining", "kitchen", "passage", "foyer", "bedroom", "master_bedroom"}
     for rid, cell in cells.items():
         if cell.spec.type in ("store", "utility", "verandah", "pooja") and not any(
-            other.spec.type in through and _wall_between(cell, other) >= MIN_DOOR_WALL_M + 0.005
+            other.spec.type in DOOR_PARTNERS.get(cell.spec.type, through) and _wall_between(cell, other) >= MIN_DOOR_WALL_M + 0.005
             for oid, other in cells.items() if oid != rid
         ):
             return f"access:{cell.spec.type}"
@@ -1435,6 +1464,12 @@ def generate(
     if plan is None:
         raise PlanningError(f"no valid plot-filling {template} plan for this plot")
 
+    return as_result(plan, specs, (origin, u_hat, v_hat), variation, spaciousness, [s.id for s in omitted])
+
+
+def as_result(plan: _Plan, specs: Sequence[RoomSpec], frame: Frame, variation: str, spaciousness: str, omitted: Sequence[str] = ()) -> Dict:
+    """The plan in the form all planners return, back in the coordinates of the plot."""
+    origin, u_hat, v_hat = frame
     room_leaves: Dict[str, BSPNode] = {}
     zone_parts: Dict[str, List[Polygon]] = {}
     for rid, cell in plan.cells.items():
@@ -1453,7 +1488,7 @@ def generate(
         "room_leaves": room_leaves,
         "dead_polygons": [],
         "unplaced_rooms": [s for s in specs if s.id not in room_leaves],
-        "omitted_optional_rooms": [s.id for s in omitted],
+        "omitted_optional_rooms": list(omitted),
         "added_rooms": sorted(rid for rid in room_leaves if rid not in requested and rid != PASSAGE_ID),
         "corridors": [],
         "corridor_polygons": [],

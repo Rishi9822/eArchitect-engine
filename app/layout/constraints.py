@@ -10,12 +10,17 @@ import logging
 from typing import List, Dict, Optional, Set, Any, Tuple
 from dataclasses import dataclass
 
+import shapely
 from shapely.geometry import Polygon
 
 from ..config import SQ_M_TO_SQ_FT
 from .bsp import RoomSpec
 
 logger = logging.getLogger(__name__)
+
+# Rooms share walls that differ by rounding only.  Without a grid GEOS sometimes returns a
+# whole room as the overlap of two rooms that merely touch.
+GRID_M = 1e-6
 
 
 # ─────────────────────────────────────────────
@@ -186,7 +191,7 @@ def check_room_no_overlap(
             pa, pb = room_polygons[id_a], room_polygons[id_b]
             if not pa.intersects(pb):
                 continue
-            inter = pa.intersection(pb)
+            inter = shapely.intersection(pa, pb, grid_size=GRID_M)
             if not inter.is_empty and inter.area > tolerance_sqm:
                 errors.append({
                     "code": "ROOM_NO_OVERLAP",
@@ -220,7 +225,7 @@ def check_room_inside_boundary(
     errors = []
     for room_id, poly in room_polygons.items():
         if not inner_polygon.contains(poly):
-            outside = poly.difference(inner_polygon)
+            outside = shapely.difference(poly, inner_polygon, grid_size=GRID_M)
             if not outside.is_empty and outside.area > poly.area * (max_outside_pct / 100.0):
                 errors.append({
                     "code": "ROOM_INSIDE_BOUNDARY",

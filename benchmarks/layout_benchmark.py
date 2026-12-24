@@ -73,15 +73,18 @@ def _measure(response: dict, programme: str) -> dict:
     wanted = sum(count for _, count, _ in PROGRAMMES[programme])
     extra = set(best.get("added_rooms", []))
     delivered = sum(1 for r in rooms if r["type"] not in ("parking", "passage", "corridor", "staircase") and r["id"] not in extra)
+    delivered += any(r.get("variant") == "living_dining" for r in rooms)      # two rooms in one
     total_area = sum(r["area_sqm"] for r in rooms) or 1.0
     passage = sum(r["area_sqm"] for r in rooms if r["type"] in ("passage", "corridor"))
     buildable = response["buildable_area"]["area_sqm"] or 1.0
     footprint = best.get("footprint", {}).get("area_sqm") or total_area
     score = best.get("score", {})
     breakdown = score.get("breakdown", score)
+    links = [(d.get("from_room"), d.get("to_room")) for d in best["doors"]]
+    links += [(e.get("from_room"), e.get("room_id")) for e in best["entrances"]]
     bay_to_living = any(
-        {types.get(d.get("from_room")), types.get(d.get("to_room"))} == {"parking", "living"}
-        for d in best["doors"]
+        {types.get(a), types.get(b)} == {"parking", "living"}
+        for a, b in links
     )
     return {
         "rooms_kept": min(1.0, delivered / wanted),

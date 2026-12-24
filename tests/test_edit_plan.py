@@ -71,10 +71,14 @@ def test_moving_a_wall_gives_to_one_side_what_it_takes_from_the_other(client, ma
             continue
         response = _edit(client, made, {"kind": "move_wall", "start": wall["start"], "end": wall["end"], "distance": 0.1})
         assert response.status_code == 200
-        after = _areas(response.json()["candidates"][0])
+        moved = response.json()["candidates"][0]
+        after = _areas(moved)
         change = {r: after[r] - before[r] for r in before if abs(after[r] - before[r]) > 0.01}
         assert set(change) == set(wall["rooms"])
-        assert sum(change.values()) == pytest.approx(0.0, abs=0.02)
+        assert min(change.values()) < 0.0 < max(change.values())
+        # the wall stays straight: where garden lies behind a part of it, the house grows or shrinks a little there
+        assert sum(change.values()) == pytest.approx(moved["footprint"]["area_sqm"] - cand["footprint"]["area_sqm"], abs=0.02)
+        assert abs(sum(change.values())) < 0.5 * max(map(abs, change.values()))
         tried += 1
         if tried == 3:
             break
@@ -85,7 +89,8 @@ def test_the_passage_keeps_its_width_when_its_wall_moves(client, made):
     _, _, cand = made
     passage = _first(cand, "passage")
     wall = max((w for w in cand["movable_walls"] if passage in w["rooms"]), key=lambda w: w["max"] - w["min"])
-    distance = 0.1 if wall["max"] >= 0.1 else -0.1
+    distance = min(0.1, wall["max"]) or max(-0.1, wall["min"])
+    assert distance
     response = _edit(client, made, {"kind": "move_wall", "start": wall["start"], "end": wall["end"], "distance": distance})
     after = response.json()["candidates"][0]
     width = lambda c: next(r["min_width_m"] for r in c["rooms"] if r["id"] == passage)  # noqa: E731
@@ -103,7 +108,7 @@ def test_the_house_has_no_gap_after_a_move(client, made):
 
 def test_a_broken_result_is_shown_with_its_problem(client, made):
     _, _, cand = made
-    response = _edit(client, made, {"kind": "swap_rooms", "room_a": _first(cand, "bedroom"), "room_b": _first(cand, "toilet")})
+    response = _edit(client, made, {"kind": "swap_rooms", "room_a": _first(cand, "living"), "room_b": _first(cand, "toilet")})
     assert response.status_code == 200
     changed = response.json()["candidates"][0]
     assert not changed["validation"]["valid"] and changed["validation"]["errors"]
@@ -157,22 +162,32 @@ def test_a_verandah_never_ends_up_inside_the_house(client):
     asked = _request("rectangle", "2bhk")
     asked["rooms"] = [
         {"type": kind, "count": count, "min_area": area}
-        for kind, count, area in (("living", 1, 160), ("dining", 1, 90), ("kitchen", 1, 80), ("bedroom", 2, 120), ("toilet", 2, 40))
+        for kind, count, area in (("living", 1, 160), ("dining", 1, 90), ("kitchen", 1, 80), ("bedroom", 2, 120), ("toilet", 2, 40), ("verandah", 1, 60))
     ]
     asked["entrance"] = {"side": "front", "width": 1.2}
     asked["preferences"] = {"parking": True, "ventilation_priority": True, "natural_light_priority": True, "vastu": True}
     asked["plot"].update(points=[{"x": x, "y": y} for x, y in ((0, 0), (18, 0), (22, 8), (10, 16), (-2, 8))], facing="south", setback=1.5)
-    cand = client.post(GENERATE, json=asked).json()["candidates"][0]
-    assert any(r["type"] == "verandah" for r in cand["rooms"])
-    wall = next(w for w in cand["movable_walls"] if len(w["rooms"]) == 1 and w["max"] >= 1.05 and "bedroom" in w["rooms"][0])
-    move = {"kind": "move_wall", "start": wall["start"], "end": wall["end"], "distance": 1.05}
-    cand = _edit(client, (asked, None, cand), move).json()["candidates"][0]
-    for attempt in range(3):
-        options = _edit(client, (asked, None, cand), {"kind": "replan", "locked": ["living_0"], "attempt": attempt}).json()["candidates"]
-        for option in options:
-            sitout = _first(option, "verandah")
-            outside = [w["length"] for w in option["walls"] if w["type"] == "exterior" and sitout in (w["room_a"], w["room_b"])]
-            assert max(outside, default=0.0) >= 0.95
+    plans = client.post(GENERATE, json=asked).json()["candidates"]
+    assert any(r["type"] == "verandah" for r in plans[0]["rooms"])
+    # Not every plan can be planned again with the living room locked: take the first that can.
+    moves = (
+        (cand, {"kind": "move_wall", "start": w["start"], "end": w["end"], "distance": 1.05})
+        for cand in plans for w in cand["movable_walls"]
+        if len(w["rooms"]) == 1 and w["max"] >= 1.05 and not w["rooms"][0].startswith(("living", "staircase", "parking"))
+    )
+    options = []
+    for cand, move in moves:
+        moved = _edit(client, (asked, None, cand), move).json()["candidates"][0]
+        for attempt in range(3):
+            replan = {"kind": "replan", "locked": ["living_0"], "attempt": attempt}
+            options += _edit(client, (asked, None, moved), replan).json().get("candidates", [])
+        if options:
+            break
+    assert options, "nothing was planned again, so nothing was checked"
+    for option in options:
+        sitout = _first(option, "verandah")
+        outside = [w["length"] for w in option["walls"] if w["type"] == "exterior" and sitout in (w["room_a"], w["room_b"])]
+        assert max(outside, default=0.0) >= 0.95
 
 
 def test_locking_everything_leaves_nothing_to_do(client, made):

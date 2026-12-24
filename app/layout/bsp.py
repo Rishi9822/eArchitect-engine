@@ -30,6 +30,7 @@ from ..config import (
     ZONE_ORDER,
     ZONE_RATIOS,
     ROOM_AREA_CAPS_SQM,
+    VARIANT_PROGRAM_SPECS,
     MAX_BSP_DEPTH,
     MIN_POLYGON_AREA_SQM,
     MAX_ASPECT_RATIO,
@@ -82,6 +83,7 @@ class RoomSpec:
     priority: int = 50
     requires_exterior_wall: bool = False
     size_factor: float = 1.0          # >1 under the "generous" room-size preference
+    variant: str = ""                 # see config.VARIANT_PROGRAM_SPECS
 
 
 @dataclass
@@ -129,9 +131,14 @@ def build_room_specs(
             seen_type_counts[room_type] = cur_idx + 1
 
             min_area_sqm = req["min_area_sqm"]
-            cap_min, cap_max = ROOM_AREA_CAPS_SQM.get(room_type, (min_area_sqm, min_area_sqm * 2.0))
+            variant = req.get("variant", "")
+            if variant:
+                cap_min, cap_max = VARIANT_PROGRAM_SPECS[variant]["min"], VARIANT_PROGRAM_SPECS[variant]["max"]
+                factor = 1.0
+            else:
+                cap_min, cap_max = ROOM_AREA_CAPS_SQM.get(room_type, (min_area_sqm, min_area_sqm * 2.0))
+                factor = size_factor(room_type, preferences.get("spaciousness"))
             min_area_sqm = max(min_area_sqm, cap_min)
-            factor = size_factor(room_type, preferences.get("spaciousness"))
             max_area_sqm = req.get("max_area_sqm", cap_max * factor)
             if max_area_sqm < min_area_sqm:
                 max_area_sqm = min_area_sqm * 1.5
@@ -162,6 +169,7 @@ def build_room_specs(
                     preferred_aspect_ratio=preferred_ar,
                     max_aspect_ratio=max_ar,
                     priority=req.get("priority", 50),
+                    variant=variant,
                     requires_exterior_wall=req.get(
                         "requires_exterior_wall",
                         defaults.requires_exterior_wall,

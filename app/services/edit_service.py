@@ -11,19 +11,19 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections import defaultdict
 from dataclasses import replace
 from typing import Dict, List
 
 from shapely.geometry import Polygon
-from shapely.ops import unary_union
 
 from ..api.errors import EditInvalidError, EditNoAlternativeError
-from ..config import ENGINE_BUILD, ENGINE_VERSION, ROOM_PROGRAM_SPECS, RULES_VERSION, SPACIOUSNESS_FACTORS, ZONE_MAP
-from ..layout.bsp import BSPNode, RoomSpec, build_room_specs
+from ..config import (
+    ENGINE_BUILD, ENGINE_VERSION, ROOM_PROGRAM_SPECS, RULES_VERSION, SPACIOUSNESS_FACTORS, VARIANT_PROGRAM_SPECS, ZONE_MAP,
+)
+from ..layout.alternatives import as_planner_result, program_of
+from ..layout.bsp import RoomSpec, build_room_specs
 from ..layout.edit import EditablePlan, EditError, PASSAGES, move_wall, read_plan, replan, swap_rooms
 from ..layout.entrance import access_facing
-from ..layout.strategies.architect import ENTRANCE_CLEARANCE_M, MIN_ENTRANCE_FRONTAGE_M, _Program
 from ..layout.strategies.plot_bsp import _Sizer
 from ..models.edit_models import EditLayoutRequest
 from ..optimization.ranking import rank_value
@@ -52,33 +52,14 @@ def _room_specs(request: EditLayoutRequest, preferences: dict) -> Dict[str, Room
                 max_aspect_ratio=30.0 if kind in PASSAGES else 4.0,
                 **({} if spec is None else {"priority": spec.priority}),
             )
+        if room.variant:
+            sizes = VARIANT_PROGRAM_SPECS[room.variant]
+            spec = replace(
+                spec, variant=room.variant, min_area_sqm=sizes["min"], max_area_sqm=sizes["max"],
+                min_width_m=sizes["min_width"], min_length_m=sizes["min_width"], size_factor=1.0,
+            )
         specs[room.id] = spec
     return specs
-
-
-def _program(plan: EditablePlan, added: List[str], entrance_width: float) -> _Program:
-    prog = _Program.from_specs([s for rid, s in plan.specs.items() if s.type not in PASSAGES and rid not in added])
-    prog.entrance_width = entrance_width
-    prog.entrance_frontage = max(MIN_ENTRANCE_FRONTAGE_M, entrance_width + ENTRANCE_CLEARANCE_M)
-    return prog
-
-
-def _as_planner_result(plan: EditablePlan, spaciousness: str, added: List[str], variation: str) -> dict:
-    rooms = plan.rooms_xy()
-    zones: Dict[str, List[Polygon]] = defaultdict(list)
-    for rid, poly in rooms.items():
-        zones[plan.specs[rid].zone].append(poly)
-    return {
-        "strategy": "edited",
-        "variation": variation,
-        "spaciousness": spaciousness,
-        "zone_polygons": {zone: unary_union(parts) for zone, parts in zones.items()},
-        "room_leaves": {rid: BSPNode(polygon=poly, room=plan.specs[rid]) for rid, poly in rooms.items()},
-        "dead_polygons": [],
-        "unplaced_rooms": [],
-        "added_rooms": added,
-        "footprint_polygon": plan.footprint_xy(),
-    }
 
 
 def edit_layout_response(request: EditLayoutRequest) -> dict:
@@ -98,7 +79,7 @@ def edit_layout_response(request: EditLayoutRequest) -> dict:
         plan = read_plan(
             {r.id: _polygon(r.id, [(p.x, p.y) for p in r.polygon]) for r in request.plan.rooms}, specs, buildable, access,
         )
-        prog = _program(plan, added, float(entrance["width"]))
+        prog = program_of(plan, added, float(entrance["width"]))
         sizer = _Sizer(SPACIOUSNESS_FACTORS[spaciousness], tuple(prog.attachments()), [s.id for s in prog.parking])
         if operation.kind == "move_wall":
             plans = [move_wall(plan, (operation.start.x, operation.start.y), (operation.end.x, operation.end.y), operation.distance)]
@@ -120,7 +101,7 @@ def edit_layout_response(request: EditLayoutRequest) -> dict:
     candidates: List[dict] = []
     for i, changed in enumerate(plans):
         candidate = _process_single_candidate(
-            candidate_result=_as_planner_result(changed, spaciousness, added, operation.kind),
+            candidate_result=as_planner_result(changed, "edited", operation.kind, spaciousness, added),
             specs=[s for s in specs.values() if s.type not in PASSAGES],
             plot_polygon=plot_polygon,
             inner_polygon=buildable,

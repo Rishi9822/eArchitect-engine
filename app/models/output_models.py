@@ -137,9 +137,9 @@ class FurnitureItem(BaseModel):
 # ─────────────────────────────────────────────
 
 class DoorOutput(BaseModel):
-    """An internal or entrance door, or an opening without a leaf (staircase)."""
+    """An internal or entrance door, a door onto a terrace, or an opening without a leaf (staircase)."""
     id: str
-    type: Literal["main_entrance", "internal", "service", "shutter", "opening"]
+    type: Literal["main_entrance", "internal", "service", "shutter", "opening", "terrace"]
     width: float
     position: Coordinate
     wall_id: Optional[str] = None

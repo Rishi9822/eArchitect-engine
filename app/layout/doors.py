@@ -203,12 +203,12 @@ def classify_door_edge(
     return 4.0
 
 
-def _own_toilets(candidate_edges: List[dict]) -> Dict[str, str]:
+def _own_toilets(candidate_edges: List[dict], keep_common: bool = True) -> Dict[str, str]:
     """toilet id -> bedroom id: which toilet belongs to which bedroom.
 
     Master bedrooms choose first.  A toilet nobody else can reach is taken before one that
     could also serve the whole house, and one toilet with a door to the passage or the
-    living room always stays common.
+    living room always stays common (unless ``keep_common`` is off).
     """
     beds: Dict[str, Set[str]] = defaultdict(set)
     masters: Set[str] = set()
@@ -227,7 +227,7 @@ def _own_toilets(candidate_edges: List[dict]) -> Dict[str, str]:
     own: Dict[str, str] = {}
     for bed in sorted(beds, key=lambda b: (b not in masters, len(beds[b]), b)):
         for toilet in sorted(beds[bed] - set(own), key=lambda t: (t in common, t)):
-            if toilet not in common or common - set(own) - {toilet}:
+            if not keep_common or toilet not in common or common - set(own) - {toilet}:
                 own[toilet] = bed
                 break
     return own
@@ -244,6 +244,8 @@ def generate_doors(
     room_polygons: Dict[str, Polygon],
     room_types: Dict[str, str],
     entrance_room_id: Optional[str] = None,
+    keep_common_toilet: bool = True,
+    front_door: bool = True,
 ) -> List[dict]:
     """
     Generate architecturally valid doors using an adjacency graph and MST.
@@ -259,6 +261,8 @@ def generate_doors(
         room_polygons:    {room_id: Polygon}
         room_types:       {room_id: room_type_str}
         entrance_room_id: room connected to main entrance (root of spanning tree)
+        keep_common_toilet: one toilet stays open to the whole house
+        front_door:       ``False`` upstairs, where the root is a stair landing, not an entrance
 
     Returns:
         DoorList of door dicts
@@ -320,7 +324,7 @@ def generate_doors(
 
             # The entrance room never opens straight into a bedroom unless that is the
             # only way in (cost 50 keeps it a last resort).
-            if entrance_room_id and (
+            if front_door and entrance_room_id and (
                 (id_a == entrance_room_id and type_b.lower() in ("bedroom", "master_bedroom"))
                 or (id_b == entrance_room_id and type_a.lower() in ("bedroom", "master_bedroom"))
             ):
@@ -368,7 +372,7 @@ def generate_doors(
         elif tb == "master_bedroom" and ta in ("toilet", "bathroom"):
             master_toilets[edge["id_b"]].add(edge["id_a"])
 
-    own_toilet = _own_toilets(candidate_edges)
+    own_toilet = _own_toilets(candidate_edges, keep_common_toilet)
     # toilets that can open onto the passage: there the bedrooms reach them without crossing the living room
     by_passage: Set[str] = {
         edge[f"id_{bath}"] for edge in candidate_edges for bath, other in (("a", "b"), ("b", "a"))
@@ -509,7 +513,7 @@ def generate_doors(
 
     extra_required_edges = []
     # If public toilet is not yet reachable without crossing a bedroom, add an edge from public/corridor to any toilet
-    if toilet_count > 0 and not _root_has_public_toilet(tree_edges):
+    if keep_common_toilet and toilet_count > 0 and not _root_has_public_toilet(tree_edges):
         for e in sorted(candidate_edges, key=_edge_order):
             pair = tuple(sorted([e["id_a"], e["id_b"]]))
             if pair in tree_edge_set:

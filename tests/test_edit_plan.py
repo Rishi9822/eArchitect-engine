@@ -7,6 +7,8 @@ from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 from app.main import app
+from app.services import edit_service
+from benchmarks.irregular_benchmark import request_for
 from benchmarks.layout_benchmark import _request
 
 GENERATE, EDIT = "/api/v1/layouts/generate", "/api/v1/layouts/edit"
@@ -188,6 +190,34 @@ def test_a_verandah_never_ends_up_inside_the_house(client):
         sitout = _first(option, "verandah")
         outside = [w["length"] for w in option["walls"] if w["type"] == "exterior" and sitout in (w["room_a"], w["room_b"])]
         assert max(outside, default=0.0) >= 0.95
+
+
+def test_a_house_with_nothing_to_reshuffle_is_divided_afresh(client, monkeypatch):
+    # On this notched plot no other arrangement exists inside the parts of the house as they are.
+    asked = request_for("ui_notch", "3bhk")
+    cand = client.post(GENERATE, json=asked).json()["candidates"][0]
+    living = _first(cand, "living")
+    operation = {"kind": "replan", "locked": [living]}
+    with monkeypatch.context() as parts_only:
+        parts_only.setattr(edit_service, "around_locked", lambda *args, **kwargs: [])
+        assert _edit(client, (asked, None, cand), operation).status_code == 422
+
+    response = _edit(client, (asked, None, cand), operation)
+    assert response.status_code == 200, response.json()
+    options = response.json()["candidates"]
+    assert 1 <= len(options) <= 3
+    before = _polys(cand)
+    house = unary_union(list(before.values()))
+    for option in options:
+        assert option["validation"]["valid"], option["validation"]["errors"]
+        after = _polys(option)
+        assert set(before) <= set(after)                      # nothing asked for is lost
+        for rid in (living, _first(cand, "parking")):
+            assert after[rid].symmetric_difference(before[rid]).area < 0.02, rid
+        assert unary_union(list(after.values())).symmetric_difference(house).area < 0.1
+        assert any(after[r].centroid.distance(before[r].centroid) > 0.5 for r in before)
+    again = _edit(client, (asked, None, cand), operation).json()["candidates"]
+    assert [_areas(o) for o in again] == [_areas(o) for o in options]
 
 
 def test_locking_everything_leaves_nothing_to_do(client, made):

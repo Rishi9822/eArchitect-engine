@@ -274,6 +274,12 @@ class _Program:
     priv_extra: List[RoomSpec] = field(default_factory=list)
     entrance_frontage: float = MIN_ENTRANCE_FRONTAGE_M   # road-side wall the entrance room must show
     entrance_width: float = 1.2
+    # False for a floor above the ground: it is reached by the stair, not from the road
+    needs_entrance: bool = True
+    # False where every toilet may belong to a bedroom (a floor above: guests use the ground floor)
+    common_toilet: bool = True
+    # least area the house covers, when it has to carry a floor above
+    min_footprint_m2: float = 0.0
     # the kitchen must share a door-wide wall with the dining room; only the spine
     # layout with the living room between dining and kitchen gives that up
     strict_kitchen: bool = True
@@ -320,7 +326,8 @@ class _Program:
 
         At least one toilet always stays common (reachable from the passage).
         """
-        n_attached = max(0, min(len(self.beds), len(self.toilets) - 1))
+        spare = 1 if self.common_toilet or len(self.toilets) < len(self.beds) else 0
+        n_attached = max(0, min(len(self.beds), len(self.toilets) - spare))
         return {self.toilets[i].id: self.beds[i].id for i in range(n_attached)}
 
     def _service_extras(self) -> Tuple[List[RoomSpec], List[RoomSpec]]:

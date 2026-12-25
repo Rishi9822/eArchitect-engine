@@ -126,12 +126,24 @@ class PreferencesInput(BaseModel):
 # TOP-LEVEL REQUEST
 # ─────────────────────────────────────────────
 
+def check_programme(rooms: List[RoomRequirement], upper_rooms: List[RoomRequirement]) -> None:
+    total = sum(r.count for r in (*rooms, *upper_rooms))
+    if total > MAX_ROOMS_TOTAL:
+        raise ValueError(f"At most {MAX_ROOMS_TOTAL} rooms in total may be requested (got {total})")
+    if any(r.type.lower() in ("parking", "staircase") for r in upper_rooms):
+        raise ValueError("A first floor cannot have parking, and its staircase is added by the engine")
+
+
 class GenerateLayoutRequest(BaseModel):
     """
     Top-level request body for POST /api/v1/layouts/generate.
     """
     plot: PlotInput
     rooms: List[RoomRequirement] = Field(..., min_length=1, max_length=MAX_ROOM_ENTRIES)
+    upper_rooms: List[RoomRequirement] = Field(
+        default_factory=list, max_length=MAX_ROOM_ENTRIES,
+        description="Rooms of a first floor; empty for a ground floor only house",
+    )
     entrance: EntranceInput = Field(default_factory=EntranceInput)
     preferences: Optional[PreferencesInput] = Field(default_factory=PreferencesInput)
     candidate_count: int = Field(1, ge=1, le=10, description="Number of layout candidates")
@@ -139,7 +151,5 @@ class GenerateLayoutRequest(BaseModel):
 
     @model_validator(mode="after")
     def bounded_programme(self) -> "GenerateLayoutRequest":
-        total = sum(r.count for r in self.rooms)
-        if total > MAX_ROOMS_TOTAL:
-            raise ValueError(f"At most {MAX_ROOMS_TOTAL} rooms in total may be requested (got {total})")
+        check_programme(self.rooms, self.upper_rooms)
         return self

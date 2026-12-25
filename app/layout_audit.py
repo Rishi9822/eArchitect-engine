@@ -324,6 +324,9 @@ def audit_candidate(
             "details": details or {},
         })
 
+    # A floor above the ground is entered by the stair (``arrival``), not by a front door,
+    # and needs no toilet for guests: that one is downstairs.
+    level = int(candidate.get("level") or 0)
     rooms_raw = candidate.get("rooms", [])
     corridors_raw = candidate.get("corridors", [])
     dead_spaces_raw = candidate.get("dead_spaces", [])
@@ -723,7 +726,7 @@ def audit_candidate(
                 if t in reach_pub:
                     common_toilets_found.add(t)
 
-        if not common_toilets_found:
+        if not common_toilets_found and not level:
             detail = {"toilets": toilets, "doors": [(d["id"], d["from_room"], d["to_room"]) for d in doors_raw]}
             toilet_failures.append({"code": "NO_COMMON_TOILET", **detail})
             add_error(
@@ -746,8 +749,12 @@ def audit_candidate(
                 circ_failures.append({"code": "FORBIDDEN_DOOR", **fd})
                 add_error("CIRCULATION", f"Forbidden door {fd['door_id']}: {fd['from']} <-> {fd['to']}", fd)
 
-    if len(entrances_raw) == 1:
-        er = entrances_raw[0].get("room_id")
+    if level or len(entrances_raw) == 1:
+        er = candidate.get("arrival") if level else entrances_raw[0].get("room_id")
+        if level and er not in room_types:
+            detail = {"arrival": er}
+            circ_failures.append({"code": "NO_STAIR", **detail})
+            add_error("CIRCULATION", "A floor above the ground needs the staircase to arrive on it", detail)
         if er and er in room_types:
             dist_map = _bfs(er)
             expected_nodes = {nid for nid, t in room_types.items() if t != "parking"}
@@ -937,7 +944,12 @@ def audit_candidate(
 
     # ── 8. ENTRANCE ───────────────────────────────────────────
     entrance_failures: List[dict] = []
-    if len(entrances_raw) != 1:
+    if level:
+        if entrances_raw:
+            detail = {"count": len(entrances_raw)}
+            entrance_failures.append(detail)
+            add_error("ENTRANCE", "A floor above the ground has no front door", detail)
+    elif len(entrances_raw) != 1:
         detail = {"count": len(entrances_raw)}
         entrance_failures.append(detail)
         add_error("ENTRANCE", f"Expected 1 entrance, found {len(entrances_raw)}", detail)

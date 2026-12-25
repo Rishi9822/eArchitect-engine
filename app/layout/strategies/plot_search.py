@@ -103,6 +103,7 @@ Tree = Union[str, list]           # a room id, or [axis, part, part, ...]
 Hall = Tuple[str, float, bool]
 
 GARDEN = "garden_"
+PARTS = "P"           # root of a tree that divides several separate pieces of land (see ``infill``)
 MAX_GARDENS = 4
 MAX_ADDED_ROOMS = 3
 SMALL_ROOMS = frozenset({"store", "utility", "pooja", "verandah", "foyer"})
@@ -186,7 +187,8 @@ def _places(tree: Tree, out: Optional[List[Tuple[list, int]]] = None) -> List[Tu
 def _groups(tree: Tree, out: Optional[List[list]] = None) -> List[list]:
     out = [] if out is None else out
     if not isinstance(tree, str):
-        out.append(tree)
+        if tree[0] != PARTS:                  # the separate pieces of land are not a cut
+            out.append(tree)
         for part in tree[1:]:
             _groups(part, out)
     return out
@@ -446,7 +448,7 @@ def _judge_rules(cells: Dict[str, _Cell], walls: _Walls, prog: _Program, road: f
         return max(0.0, 1.0 - max((walls.between(rid, o) for o in others), default=0.0) / needed)
 
     door = MIN_DOOR_WALL_M + 0.005
-    hosts = [s.id for s in (prog.foyer or prog.living)]
+    hosts = [s.id for s in (prog.foyer or prog.living)] if prog.needs_entrance else []
     front = max((length for h in hosts for faces, length in walls.outside.get(h, []) if faces), default=0.0)
     if hosts and front < prog.entrance_frontage:
         verdict.add(hosts[0], "entrance", 0.4 + 0.6 * (1.0 - front / prog.entrance_frontage))
@@ -506,6 +508,11 @@ def _judge_rules(cells: Dict[str, _Cell], walls: _Walls, prog: _Program, road: f
     for stair in prog.stairs:
         if stair.id in cells and not any(p in cells and _stair_fits(cells[stair.id], cells[p]) for p in (PASSAGE_ID, *public)):
             verdict.add(stair.id, "access", 0.5 * lacking(stair.id, [PASSAGE_ID, *public], door) + 0.2)
+    if prog.min_footprint_m2:                       # room enough for the floor above
+        sizes = [(c.poly.area, rid) for rid, c in cells.items() if c.spec.type != "parking"]
+        built = sum(c.poly.area for c in cells.values())
+        if sizes and (short := 1.0 - built / prog.min_footprint_m2) > 0.0:
+            verdict.add(max(sizes)[1], "small", short)
     through = {"living", "dining", "kitchen", "passage", "foyer", "bedroom", "master_bedroom"}
     for rid, cell in cells.items():
         if cell.spec.type in ("store", "utility", "verandah", "pooja"):
@@ -624,6 +631,8 @@ class _Search:
         faces_road: Optional[Callable[[Polygon, Polygon], bool]] = None, optional: Sequence[str] = (), without: float = 0.0, deadline: float = math.inf,
     ):
         self.faces_road = faces_road
+        self.fixed: Dict[str, _Cell] = {}          # rooms that stand where they are
+        self.open_area = self.land = plot.area     # what the cuts divide; the whole land
         self.optional = list(optional)
         self.without = without
         self.deadline = deadline
@@ -669,14 +678,13 @@ class _Search:
         rooms = sum(a for rid, a in state.areas.items() if not rid.startswith(GARDEN))
         if gardens:                                   # open land takes what the rooms leave
             passage = 12.0 if PASSAGE_ID in self.leaves else 0.0
-            spare = max(1.5 * len(gardens), self.plot.area - rooms - passage)
+            spare = max(1.5 * len(gardens), self.open_area - rooms - passage)
             scale = spare / sum(state.areas[g] for g in gardens)
             for g in gardens:
                 state.areas[g] *= scale
-        shapes: Dict[str, _Shape] = {}
-        _cut(state.tree, self.plot, state.areas, state.width, self.levels, state.snap, shapes, state.hall)
+        shapes = self._shapes(state)
         cells = {rid: _Cell.of(self._leaf(state, rid).spec, shape) for rid, shape in shapes.items() if not rid.startswith(GARDEN) and shape.area > 0.3}
-        verdict = _Verdict()
+        verdict = self._verdict()
         for rid in state.areas:
             if rid not in cells and not rid.startswith(GARDEN):
                 verdict.add(rid, "small", 1.2)
@@ -686,13 +694,27 @@ class _Search:
             _judge_shape(cell, self.leaves[rid], verdict)
         if verdict.cost > limit:
             return None
+        cells.update(self.fixed)                  # their shape is given; their neighbours are judged
         walls = _Walls(cells)
         _judge_rules(cells, walls, prog, self.plot.bounds[1], verdict)
+        self._extra_rules(cells, verdict)
         if verdict.cost > limit:
             return None
-        _judge_quality(cells, walls, self.leaves, prog, self.plot.area, verdict)
+        _judge_quality(cells, walls, self.leaves, prog, self.land, verdict)
         verdict.niceness += sum(LEFT_OUT_COST[self.specs[rid].type] for rid in state.left_out)
         return _Found(state, verdict, cells)
+
+    def _shapes(self, state: _State) -> Dict[str, _Shape]:
+        """The outline of every room and garden that the tree of ``state`` stands for."""
+        shapes: Dict[str, _Shape] = {}
+        _cut(state.tree, self.plot, state.areas, state.width, self.levels, state.snap, shapes, state.hall)
+        return shapes
+
+    def _verdict(self) -> _Verdict:
+        return _Verdict()
+
+    def _extra_rules(self, cells: Dict[str, _Cell], verdict: _Verdict) -> None:
+        """Rules of a particular job, on top of the house rules."""
 
     # ── first plans ──
 
@@ -1003,7 +1025,7 @@ class _Search:
     def _final_problem(self, found: _Found) -> Optional[str]:
         """The costlier checks, for plans that keep every rule: a room to blame, or ``None``."""
         for rid, cell in found.cells.items():
-            if not _passes_exact(_Plan({rid: cell}, 0.0)):
+            if rid not in self.fixed and not _passes_exact(_Plan({rid: cell}, 0.0)):
                 return rid
         house = unary_union([shapely.set_precision(c.poly.polygon(), 1e-6) for c in found.cells.values()])
         if not isinstance(house, Polygon) or house.interiors:
@@ -1016,13 +1038,14 @@ class _Search:
 
     def on(self, plot: _Shape, plans: Sequence[_Found]) -> List[_Found]:
         """The plans cut again on the exact ``plot``; those that no longer work there are dropped."""
-        coarse, levels = self.plot, self.levels
+        coarse = self.plot, self.levels, self.open_area, self.land
         self.plot, self.levels = plot, _levels(plot)
+        self.open_area = self.land = plot.area
         try:
             again = [self.judge(found.state.copy()) for found in plans]
             return [f for f in again if f is not None and f.verdict.broken == 0.0 and self._final_problem(f) is None]
         finally:
-            self.plot, self.levels = coarse, levels
+            self.plot, self.levels, self.open_area, self.land = coarse
 
     def late(self) -> bool:
         return time.perf_counter() > self.deadline
@@ -1086,12 +1109,15 @@ def generate(
     effort: float = 1.0,
     deadline: float = math.inf,
     attempts: Sequence[Tuple[float, frozenset, float]] = ATTEMPTS,
+    keep: frozenset = frozenset(),
+    min_footprint_m2: float = 0.0,
 ) -> List[Dict]:
     """Up to ``wanted`` plans that look different, best first; empty when none is sound.
 
     Every plan follows the plot and holds all rooms in ``specs``; when nothing with all of them
     is found, the ones left out are named in ``omitted_optional_rooms``.  ``deadline`` is a
-    ``time.perf_counter`` value.
+    ``time.perf_counter`` value.  Kinds of rooms in ``keep`` are never left out, and the rooms
+    cover at least ``min_footprint_m2`` together (a house that carries a floor above).
     """
     frame = road_frame(inner_polygon, facing=facing, road_side=road_side)
     plot = _largest_polygon(to_uv(inner_polygon, *frame))
@@ -1103,6 +1129,7 @@ def generate(
     prog.vastu_axes = (frame[1], frame[2]) if vastu else None
     prog.entrance_width = entrance_width
     prog.entrance_frontage = max(MIN_ENTRANCE_FRONTAGE_M, entrance_width + ENTRANCE_CLEARANCE_M)
+    prog.min_footprint_m2 = min_footprint_m2
     exact = _Shape([(round(x, 6), round(y, 6)) for x, y in plot.exterior.coords[:-1]])
     # The search runs on whole centimetres: rounding noise (from turning the plot, say) would
     # otherwise lead it to another plan.  The plans it finds are cut again on the exact plot.
@@ -1122,7 +1149,7 @@ def generate(
     found: List[_Found] = []
     before: Optional[List[str]] = None
     for attempt, (share, must_stay, without) in enumerate(attempts):
-        optional = [s.id for s in specs if s.type in LEFT_OUT_COST and s.type not in must_stay]
+        optional = [s.id for s in specs if s.type in LEFT_OUT_COST and s.type not in must_stay | keep]
         if found and optional:
             break
         if attempt > 2 and optional == before:

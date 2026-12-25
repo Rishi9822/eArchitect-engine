@@ -114,6 +114,7 @@ from ..optimization.candidates import PLANNING_BUDGET_S, PLOT_STRATEGY, PRIMARY_
 from ..optimization.ranking import rank_candidates, rank_value
 from ..optimization.fingerprint import layout_fingerprint
 from ..optimization.diversity import topology_signature
+from .upper_floor import GroundFloor, UpperRequest, plan_upper_floor, terrace_doors, terraces, upper_request
 from ..api.errors import (
     EngineError,
     InvalidPlotError,
@@ -226,7 +227,7 @@ def _early_gate_check(
     room_types: Dict[str, str],
     envelope_poly: Polygon,
     assignment_validation,
-    entrance_config: dict,
+    entrance_config: Optional[dict],
     facing: str,
     gate_specs: Optional[Dict[str, Dict[str, float]]] = None,
     variants: Optional[Dict[str, str]] = None,
@@ -316,7 +317,9 @@ def _early_gate_check(
                     "details": {"room_id": rid},
                 })
 
-    # Fast road-side entrance eligibility check
+    # Fast road-side entrance eligibility check (a floor above has no front door)
+    if entrance_config is None:
+        return gate_errors
     from ..layout.entrance import _road_side_boundary, _shared_road_length
     ent_w = float(entrance_config.get("width", 1.2))
     side = entrance_config.get("side", "front")
@@ -363,6 +366,9 @@ def _process_single_candidate(
     access = access_facing(facing, entrance_config.get("side", "front"))
     spaciousness = candidate_result.get("spaciousness") or preferences.get("spaciousness")
     added_rooms = list(candidate_result.get("added_rooms", []))
+    # 0 is the ground floor; a floor above is reached by the stair described in "arrival"
+    level = int(candidate_result.get("level") or 0)
+    arrival = candidate_result.get("arrival")
 
     zone_polygons = candidate_result["zone_polygons"]
     room_leaves = candidate_result["room_leaves"]
@@ -443,7 +449,7 @@ def _process_single_candidate(
     t0 = time.perf_counter()
     early_errors = _early_gate_check(
         room_polygons, room_types, envelope_poly,
-        assignment_validation, entrance_config, facing,
+        assignment_validation, None if level else entrance_config, facing,
         gate_specs=scaled_program_specs(spaciousness),
         variants=variants,
     )
@@ -560,13 +566,13 @@ def _process_single_candidate(
 
     # ── Entrance ─────────────────────────────────────────────────
     t0 = time.perf_counter()
-    entrance_data = generate_entrance(
+    entrance_data = None if level else generate_entrance(
         envelope_poly, room_polygons, room_types,
         entrance_config, facing,
     )
     if entrance_data:
         entrance_data["wall_id"] = _find_wall_id(entrance_data["position"])
-    else:
+    elif not level:
         validation_errors.append({
             "code": "ENTRANCE_NO_ELIGIBLE_ROOM",
             "severity": "error",
@@ -593,7 +599,25 @@ def _process_single_candidate(
     # ── Doors ────────────────────────────────────────────────────
     t0 = time.perf_counter()
     entrance_room_id = entrance_data.get("room_id") if entrance_data else None
-    doors_raw = generate_doors(all_polygons_dict, all_types_dict, entrance_room_id)
+    if level:
+        entrance_room_id = arrival["stair_id"]            # where one arrives on this floor
+        doors_raw = generate_doors(
+            all_polygons_dict, all_types_dict, arrival["landing_id"], arrival["keep_common_toilet"], front_door=False,
+        )
+        # The stair is entered where it arrives, and nowhere else.
+        doors_raw[:] = [d for d in doors_raw if arrival["stair_id"] not in (d.get("from_room"), d.get("to_room"))]
+        doors_raw.append({
+            "id": f"D{max([int(d['id'][1:]) for d in doors_raw], default=0) + 1:03d}",
+            "type": "opening", "width": arrival["width"], "position": dict(arrival["position"]),
+            "wall_id": None, "from_room": arrival["landing_id"], "to_room": arrival["stair_id"],
+        })
+        # upstairs ``inner_polygon`` is the roof of the floor below
+        doors_raw += terrace_doors(
+            room_polygons, room_types, terraces(inner_polygon, envelope_poly),
+            max(int(d["id"][1:]) for d in doors_raw) + 1,
+        )
+    else:
+        doors_raw = generate_doors(all_polygons_dict, all_types_dict, entrance_room_id)
     porch_id = entrance_data.get("from_room") if entrance_data else None
     if porch_id:
         # The front door is the way from the parking into that room: no second door beside it.
@@ -1052,6 +1076,7 @@ def _process_single_candidate(
         "is_fallback": candidate_result.get("is_fallback", False),
         "spaciousness": spaciousness or "standard",
         "added_rooms": added_rooms,
+        **({"level": level, "arrival": arrival["stair_id"]} if level else {}),
         "rooms": rooms_output,
         "corridors": corridors_data,
         "walls": walls_raw,
@@ -1540,6 +1565,61 @@ def attach_movable_walls(candidate: dict, inner_polygon: Polygon, access: str) -
         logger.info("Plan %s cannot be edited: its walls do not follow the road", candidate.get("id"))
 
 
+def lock_stair(candidate: dict) -> None:
+    """On a house of two floors the staircase joins them: its walls stay where they are."""
+    stairs = {r["id"] for r in candidate.get("rooms", []) if r["type"] == "staircase"}
+    candidate["movable_walls"] = [w for w in candidate.get("movable_walls", []) if not stairs & set(w["rooms"])]
+
+
+def describe_upper_floor(floor: dict, outline: Polygon, access: str) -> dict:
+    """What the client needs about a floor above, on top of the usual candidate fields."""
+    attach_movable_walls(floor, outline, access)
+    lock_stair(floor)
+    footprint = Polygon([(p["x"], p["y"]) for p in floor["footprint"]["boundary"]])
+    floor["terraces"] = [
+        {"polygon": _poly_to_coords(part), "area_sqm": round(part.area, 4)} for part in terraces(outline, footprint)
+    ]
+    floor["name"] = "First floor"
+    return floor
+
+
+def _check_upper_request(upper: UpperRequest, buildable: Polygon) -> None:
+    kinds = [s.type for s in upper.specs]
+    if any(k in _BEDROOM_TYPES for k in kinds) and not any(k in ("toilet", "bathroom") for k in kinds):
+        raise LayoutInfeasibleError("The first floor has bedrooms but no toilet. Add a toilet to the first floor.")
+    if upper.min_ground_area_m2 > buildable.area:
+        need, have = (round(a * SQ_M_TO_SQ_FT) for a in (upper.min_ground_area_m2, buildable.area))
+        raise LayoutInfeasibleError(
+            f"The first floor's rooms need a house of at least {need} sq ft, but only {have} sq ft can be built "
+            "on this plot. Ask for fewer or smaller rooms upstairs, or reduce the setback.",
+            required_area_sqft=need, available_area_sqft=have,
+        )
+
+
+def _with_upper_floors(
+    ranked: List[dict], others: List[dict], wanted: int, upper: UpperRequest, process: Callable[..., Optional[dict]],
+    inner_polygon: Polygon, access: str, entrance_width: float, vastu: bool, until: float,
+) -> List[dict]:
+    """Put a first floor on the best ground floors that can carry one, best first."""
+    listed = {c["id"] for c in ranked}
+    pool = [*ranked, *(c for c in sorted(others, key=rank_value, reverse=True) if c["id"] not in listed)]
+    out: List[dict] = []
+    for candidate in pool:
+        if len(out) >= wanted or (out and time.perf_counter() > until):
+            break
+        ground = GroundFloor.read(candidate, inner_polygon, access)
+        if ground is None:
+            continue
+        floor = plan_upper_floor(
+            ground, upper.specs,
+            lambda raw, specs, outline, label, owner=candidate["id"]: process(raw, specs, outline, f"{owner}_{label}"),
+            entrance_width, vastu, until,
+        )
+        if floor is not None:
+            out.append({**candidate, "level": 0, "upper_floors": [describe_upper_floor(floor, ground.outline_xy, access)]})
+    return out
+
+
 def generate_layout_response(
     request: GenerateLayoutRequest,
     debug: Optional[str] = None,
@@ -1589,6 +1669,10 @@ def generate_layout_response(
     )
     if preferences.get("living_dining") == "combined":
         room_reqs_expanded = _combine_living_dining(room_reqs_expanded)
+    upper = upper_request(expand_requirements(request.upper_rooms)) if request.upper_rooms else None
+    if upper is not None:
+        _check_upper_request(upper, inner_polygon)
+        preferences["staircase"] = True            # the way up
     specs = build_room_specs(room_reqs_expanded, preferences)
     # What was asked for, before anything is given up to make it fit.
     asked_reqs, asked_preferences = list(room_reqs_expanded), dict(preferences)
@@ -1602,7 +1686,7 @@ def generate_layout_response(
     # ── 5. Check feasibility (+ Graceful Degradation for small plots) ──
     response_warnings: List[dict] = []
     feasibility = check_feasibility(specs, inner_polygon)
-    if not feasibility.feasible and preferences.get("staircase"):
+    if not feasibility.feasible and preferences.get("staircase") and upper is None:
         # Not even the area is there: the requested rooms go before the stair to the roof.
         without = {**preferences, "staircase": False}
         plain_specs = build_room_specs(room_reqs_expanded, without)
@@ -1630,7 +1714,7 @@ def generate_layout_response(
                     "message": f"Program degraded gracefully to 1BHK to fit {inner_polygon.area:.1f} m2 buildable area.",
                 })
             feasibility = check_feasibility(specs, inner_polygon)
-            if not feasibility.feasible and preferences.get("staircase"):
+            if not feasibility.feasible and preferences.get("staircase") and upper is None:
                 preferences = {**preferences, "staircase": False}
                 specs = build_room_specs(degraded_reqs, preferences)
                 feasibility = check_feasibility(specs, inner_polygon)
@@ -1691,6 +1775,8 @@ def generate_layout_response(
             vastu=bool(attempt_prefs.get("vastu")),
             deadline=total_start + SEARCH_TIME_LIMIT_S,
             rescue=rescue,
+            keep=frozenset({"staircase"}) if upper else frozenset(),
+            min_footprint_m2=upper.min_ground_area_m2 if upper else 0.0,
         )
         timings["bsp_generation_ms"] = timings.get("bsp_generation_ms", 0.0) + (time.perf_counter() - t_gen) * 1000
 
@@ -1742,6 +1828,8 @@ def generate_layout_response(
         for degraded_reqs, with_stairs in _ladder_with_stairs(ladder, bool(preferences.get("staircase"))):
             if time.perf_counter() - total_start > RETRY_TIME_LIMIT_S:
                 break
+            if upper is not None and not with_stairs:
+                continue
             degraded_prefs = {**preferences, "staircase": with_stairs}
             degraded_specs = build_room_specs(degraded_reqs, degraded_prefs)
             ids = frozenset((sp.id, sp.type) for sp in degraded_specs)
@@ -1884,6 +1972,35 @@ def generate_layout_response(
             timings["rearranging_ms"] = (time.perf_counter() - t_more) * 1000
     else:
         ranked = rank_candidates(candidates_to_rank, target_count=request.candidate_count)
+
+    if upper is not None:
+        def _process_upper(raw: dict, floor_specs: List[RoomSpec], outline: Polygon, candidate_id: str) -> Optional[dict]:
+            try:
+                floor = _process_single_candidate(
+                    candidate_result=raw, specs=floor_specs, plot_polygon=plot_polygon, inner_polygon=outline,
+                    entrance_config=entrance_config, facing=request.plot.facing, road_side=request.plot.road_side,
+                    preferences={**preferences, "spaciousness": "fill"}, candidate_id=candidate_id,
+                )
+            except Exception as exc:
+                logger.warning("First floor %s processing failed: %s", candidate_id, exc)
+                return None
+            if not floor["validation"]["valid"] or _lacks_essentials(floor):
+                return None
+            return floor
+
+        t_upper = time.perf_counter()
+        ranked = _with_upper_floors(
+            ranked, candidates_to_rank, request.candidate_count, upper, _process_upper, inner_polygon, access,
+            float(entrance_config["width"]), bool(preferences.get("vastu")), total_start + FINISH_TIME_LIMIT_S,
+        )
+        timings["upper_floor_ms"] = (time.perf_counter() - t_upper) * 1000
+        if not ranked:
+            raise LayoutInfeasibleError(
+                "No first floor could be planned over the ground floor layouts for this plot. Try fewer or "
+                "smaller rooms upstairs, or give the ground floor more room.",
+                candidates_tried=len(candidates_to_rank),
+            )
+
     for position, cand in enumerate(ranked, start=1):
         cand["rank"] = position
     if len(ranked) < min(3, request.candidate_count):
@@ -1897,6 +2014,8 @@ def generate_layout_response(
         })
     for cand in ranked:
         attach_movable_walls(cand, inner_polygon, access)
+        if upper is not None:
+            lock_stair(cand)
     best_id = ranked[0]["id"]
     ranked_ids = {c["id"] for c in ranked}
 

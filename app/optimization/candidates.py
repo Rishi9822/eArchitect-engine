@@ -59,6 +59,8 @@ def generate_candidates(
     vastu: bool = False,
     deadline: float = math.inf,
     rescue: bool = False,
+    keep: frozenset = frozenset(),
+    min_footprint_m2: float = 0.0,
 ) -> List[Dict]:
     """
     Generate an internal pool of layout candidates using diverse strategy-variation pairs.
@@ -78,6 +80,8 @@ def generate_candidates(
         planner:         PLOT_STRATEGY (no fallback) or PRIMARY_STRATEGY (falls back to the legacy families)
         spaciousness:    how far rooms may grow (plot-filling planner)
         vastu:           prefer rooms in their Vastu directions (plot-filling planner)
+        keep:            kinds of rooms never left out (plot-filling planner)
+        min_footprint_m2: least area the house covers (plot-filling planner)
 
     Returns:
         list of candidate dicts with BSP results, strategy, and variation
@@ -148,6 +152,7 @@ def generate_candidates(
             spaciousness=spaciousness, vastu=vastu, effort=planning_budget_s / PLANNING_BUDGET_S,
             deadline=deadline,
             attempts=plot_search.RESCUE_ATTEMPTS if rescue else plot_search.ATTEMPTS,
+            keep=keep, min_footprint_m2=min_footprint_m2,
         )):
             result.update(seed=base_seed, candidate_index=i)
             candidates.append(result)

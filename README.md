@@ -18,6 +18,7 @@ The Engine is the mathematical foundation for the larger **eArchitect SaaS platf
 - **Never silently without parking**: where a car does not fit with the rest of the request, living and dining become one room (`preferences.living_dining`: `auto` | `combined` | `separate`) or a space for motorcycles of at least 1.5 x 2.3 m is planned (room `variant: "two_wheeler"`), with the warning `LIVING_DINING_COMBINED` or `TWO_WHEELER_PARKING`.
 - **Room sizes of a home**: a study stays under 11.5 m2 and never grows with the plot; living, dining and kitchen are kept to about 30, 18 and 15 m2 when there is a choice (a preference, not a limit), unless more is asked for. A pooja room or utility is never entered through a bedroom or toilet.
 - **Staircase to the roof**: Planned by default, also for a ground-floor-only house (`preferences.staircase`).
+- **Two floors**: list the first floor's rooms in `upper_rooms`. The first floor stands on the whole footprint of the ground floor (the car bay and verandah are built over), is reached by the same staircase from the same side, and has no entrance of its own. Where it is smaller than the ground floor, the rest is a terrace with a door to it.
 - **Furniture**: Beds, wardrobes, kitchen counter, sanitary ware, dining table, car and stair flights are placed to scale, clear of door swings, which proves that they fit; the audit checks them independently.
 - **Editing**: Move walls, swap rooms, or lock rooms and plan the rest again (`POST /api/v1/layouts/edit`).
 - **Vastu**: Optional preference (`preferences.vastu`) with a report per room. It chooses between sound plans and never overrides a building rule.
@@ -132,8 +133,12 @@ rooms of the candidate as `plan` (`{"rooms": [{"id", "type", "variant", "polygon
 |---|---|---|
 | `move_wall` | `start`, `end`, `distance` | The wall of the candidate's `movable_walls` moved along its `normal` (metres, between `min` and `max`) |
 | `swap_rooms` | `room_a`, `room_b` | The two rooms change places |
-| `replan` | `locked`, `attempt` | Up to 3 other arrangements of the unlocked rooms; the passage and the car bay stay |
+| `replan` | `locked`, `attempt` | Up to 3 other arrangements of the unlocked rooms. Locked rooms and the car bay stay. First the rooms are reshuffled inside the parts of the house as they are; then the land around the locked rooms is divided afresh, so the passage may move |
 | `check` | | The same plan, completed and audited (to reopen a saved plan) |
+
+For a house of two floors also send `upper_rooms` as generated and `plan.upper` (`{"rooms": [...], "added_rooms": [...]}`, the rooms of
+`upper_floors[0]`). `move_wall`, `swap_rooms` and `replan` take `floor: 0` (ground, the default) or `1`. The staircase cannot be moved, and
+the first floor may not reach past the ground floor.
 
 The response has the shape of a generate response. After `move_wall` and `swap_rooms` read `validation`: a plan that now breaks a rule is
 returned with its errors, so that the user can see why. `replan` only returns valid plans.
@@ -177,6 +182,17 @@ returned with its errors, so that the user can see why. `replan` only returns va
   "seed": 42
 }
 ```
+
+#### Two floors
+
+Add the first floor's rooms as `upper_rooms` (same shape as `rooms`; no parking and no staircase, which the engine adds). Bedrooms upstairs
+need a toilet upstairs. `rooms` and `upper_rooms` together stay within the room limit below.
+
+Each candidate then has `level: 0` and `upper_floors`, a list with the first floor: `level: 1`, `arrival` (the staircase's room id),
+`terraces` (`[{"polygon", "area_sqm"}]`) and its own `rooms`, `walls`, `doors`, `windows`, `furniture`, `score`, `validation` and
+`movable_walls`. A door to a terrace has type `terrace` and `to_room: null`. Only ground floors that can carry a first floor are returned;
+if none can, the answer is `422 LAYOUT_INFEASIBLE`. Requests without `upper_rooms` are answered exactly as before. Expect two floors to take
+two to three times as long as one.
 
 #### Response Structure Summary
 

@@ -873,7 +873,7 @@ def _rule_problem(cells: Dict[str, _Cell], prog: _Program) -> Optional[str]:
         if kind in HABITABLE or kind in TOILETS or kind in ("kitchen", "foyer", "parking", "verandah"):
             outside[rid] = _outside_walls(cell, [c for other, c in cells.items() if other != rid])
 
-    hosts = prog.foyer or prog.living
+    hosts = (prog.foyer or prog.living) if prog.needs_entrance else []      # none on a floor above
     if hosts and not any(road and length >= prog.entrance_frontage for h in hosts for road, length in outside[h.id]):
         return "entrance"
     for rid, walls in outside.items():

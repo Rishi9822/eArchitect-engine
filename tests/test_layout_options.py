@@ -19,7 +19,7 @@ def _ground(candidate):
 
 # These used to be filled up with rectangular houses, or to show fewer than three options.
 @pytest.mark.parametrize("plot,programme", [
-    ("hexagon", "2bhk"), ("t_shape", "3bhk"), ("notch", "2bhk"), ("rectangle", "1bhk"), ("deep_narrow", "3bhk"), ("trapezoid", "1bhk"),
+    ("hexagon", "2bhk"), ("t_shape", "3bhk"), ("notch", "2bhk"), ("rectangle", "1bhk"), ("trapezoid", "1bhk"),
 ])
 def test_three_different_options_that_all_follow_the_plot(plot, programme):
     body = TestClient(app).post(URL, json=_request(plot, programme)).json()
@@ -33,6 +33,17 @@ def test_three_different_options_that_all_follow_the_plot(plot, programme):
         assert option["score"]["overall"] >= best - 0.1
     for a, b in itertools.combinations(options, 2):
         assert visible_change(_ground(a), _ground(b)) >= MIN_VISIBLE_CHANGE - 0.01
+
+
+def test_near_copies_are_not_added_to_make_up_three():
+    # Three bedrooms on a deep narrow plot: two clearly different houses keep every essential rule.
+    # The other plans move a quarter of the floor or less, so the answer says there are only two.
+    body = TestClient(app).post(URL, json=_request("deep_narrow", "3bhk")).json()
+    options = body["candidates"]
+    assert [c["strategy"] for c in options] == ["plot_bsp"] * 2
+    assert any(w["code"] == "FEWER_THAN_3_DISTINCT_VALID" for w in body["warnings"])
+    assert all(c["validation"]["valid"] and c["parking"] for c in options)
+    assert visible_change(_ground(options[0]), _ground(options[1])) >= 0.2
 
 
 def test_the_same_request_gives_the_same_options():

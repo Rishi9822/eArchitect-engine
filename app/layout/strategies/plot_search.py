@@ -529,7 +529,9 @@ def _road_level(cell: _Cell, road: float) -> float:
     return min(road, cell.poly.bounds[1]) if cell.poly.bounds[1] < road + 0.02 else road
 
 
-def _judge_quality(cells: Dict[str, _Cell], walls: _Walls, leaves: Dict[str, Leaf], prog: _Program, land: float, verdict: _Verdict) -> None:
+def _judge_quality(
+    cells: Dict[str, _Cell], walls: _Walls, leaves: Dict[str, Leaf], prog: _Program, land: float, verdict: _Verdict, land_cost: float = OPEN_LAND_COST,
+) -> None:
     total = 0.0
     for rid, cell in cells.items():
         u0, v0, u1, v1 = cell.poly.bounds
@@ -561,7 +563,7 @@ def _judge_quality(cells: Dict[str, _Cell], walls: _Walls, leaves: Dict[str, Lea
     adjacency = evaluate_adjacency({rid: c.spec.type for rid, c in cells.items()}, walls.between)[0]
     verdict.niceness += (
         total / max(1, len(cells)) + 1.5 * passage / footprint + ADJACENCY_COST * (1.0 - adjacency)
-        + OPEN_LAND_COST * max(0.0, 1.0 - footprint / land) + EDGE_COST * max(0.0, around / math.sqrt(footprint) - 4.0)
+        + land_cost * max(0.0, 1.0 - footprint / land) + EDGE_COST * max(0.0, around / math.sqrt(footprint) - 4.0)
     )
     if prog.vastu_axes:
         verdict.niceness += VASTU_WEIGHT * (1.0 - _vastu(cells, prog.vastu_axes))
@@ -625,6 +627,8 @@ class _Search:
     ``optional``: ids of rooms that may be left out (none: every plan has all rooms);
     ``without``: the share of them the first plans already do without.
     """
+
+    land_cost = OPEN_LAND_COST                 # what unused land counts against a plan
 
     def __init__(
         self, plot: _Shape, prog: _Program, specs: Sequence[RoomSpec], factor: float, seed: int,
@@ -695,12 +699,12 @@ class _Search:
         if verdict.cost > limit:
             return None
         cells.update(self.fixed)                  # their shape is given; their neighbours are judged
-        walls = _Walls(cells)
+        walls = self.walls = _Walls(cells)
         _judge_rules(cells, walls, prog, self.plot.bounds[1], verdict)
         self._extra_rules(cells, verdict)
         if verdict.cost > limit:
             return None
-        _judge_quality(cells, walls, self.leaves, prog, self.land, verdict)
+        _judge_quality(cells, walls, self.leaves, prog, self.land, verdict, self.land_cost)
         verdict.niceness += sum(LEFT_OUT_COST[self.specs[rid].type] for rid in state.left_out)
         return _Found(state, verdict, cells)
 
@@ -1093,6 +1097,53 @@ def _options(found: Sequence[_Found], wanted: int) -> List[_Found]:
     return out
 
 
+@dataclass
+class _Site:
+    """The plot and programme of a job, ready to be searched."""
+
+    frame: tuple                      # road frame of the plot: origin, along the road, into the plot
+    prog: _Program
+    exact: _Shape                     # the plot in that frame
+    coarse: _Shape                    # the same on whole centimetres, which the search works on
+    faces_road: Callable[[Polygon, Polygon], bool]
+    arrives_well: Callable[["_Found"], bool]
+
+    @classmethod
+    def of(
+        cls, inner_polygon: Polygon, specs: Sequence[RoomSpec], facing: str, road_side: str,
+        entrance_width: float, vastu: bool, min_footprint_m2: float,
+    ) -> Optional["_Site"]:
+        """``None`` when there is no land or no room to enter the house by."""
+        frame = road_frame(inner_polygon, facing=facing, road_side=road_side)
+        plot = _largest_polygon(to_uv(inner_polygon, *frame))
+        if plot is None or plot.is_empty:
+            return None
+        prog = _Program.from_specs(specs)
+        if not prog.living and not prog.foyer:
+            return None
+        prog.vastu_axes = (frame[1], frame[2]) if vastu else None
+        prog.entrance_width = entrance_width
+        prog.entrance_frontage = max(MIN_ENTRANCE_FRONTAGE_M, entrance_width + ENTRANCE_CLEARANCE_M)
+        prog.min_footprint_m2 = min_footprint_m2
+        exact = _Shape([(round(x, 6), round(y, 6)) for x, y in plot.exterior.coords[:-1]])
+        # The search runs on whole centimetres: rounding noise (from turning the plot, say) would
+        # otherwise lead it to another plan.  The plans it finds are cut again on the exact plot.
+        coarse = _Shape([(round(x, 2), round(y, 2)) for x, y in plot.exterior.coords[:-1]])
+
+        def faces_road(house: Polygon, room: Polygon) -> bool:
+            """The entrance is placed on the real plot, where a side wall may count as the front."""
+            road = _road_side_boundary(to_xy(house, *frame), road_side, facing)
+            return road is not None and _shared_road_length(to_xy(room, *frame), road) >= prog.entrance_frontage
+
+        def arrives_well(plan: _Found) -> bool:
+            """You step out of the car into the living room."""
+            cells = plan.cells
+            bay, living = (next((c for c in cells.values() if c.spec.type == kind), None) for kind in ("parking", "living"))
+            return bay is None or living is None or _wall_between(bay, living) >= MIN_DOOR_WALL_M
+
+        return cls(frame, prog, exact, coarse, faces_road, arrives_well)
+
+
 # ─────────────────────────────────────────────
 # PUBLIC ENTRY POINT
 # ─────────────────────────────────────────────
@@ -1119,32 +1170,12 @@ def generate(
     ``time.perf_counter`` value.  Kinds of rooms in ``keep`` are never left out, and the rooms
     cover at least ``min_footprint_m2`` together (a house that carries a floor above).
     """
-    frame = road_frame(inner_polygon, facing=facing, road_side=road_side)
-    plot = _largest_polygon(to_uv(inner_polygon, *frame))
-    if plot is None or plot.is_empty:
+    site = _Site.of(inner_polygon, specs, facing, road_side, entrance_width, vastu, min_footprint_m2)
+    if site is None:
         return []
-    prog = _Program.from_specs(specs)
-    if not prog.living and not prog.foyer:
-        return []
-    prog.vastu_axes = (frame[1], frame[2]) if vastu else None
-    prog.entrance_width = entrance_width
-    prog.entrance_frontage = max(MIN_ENTRANCE_FRONTAGE_M, entrance_width + ENTRANCE_CLEARANCE_M)
-    prog.min_footprint_m2 = min_footprint_m2
-    exact = _Shape([(round(x, 6), round(y, 6)) for x, y in plot.exterior.coords[:-1]])
-    # The search runs on whole centimetres: rounding noise (from turning the plot, say) would
-    # otherwise lead it to another plan.  The plans it finds are cut again on the exact plot.
-    coarse = _Shape([(round(x, 2), round(y, 2)) for x, y in plot.exterior.coords[:-1]])
-
-    def faces_road(house: Polygon, room: Polygon) -> bool:
-        """The entrance is placed on the real plot, where a side wall may count as the front."""
-        road = _road_side_boundary(to_xy(house, *frame), road_side, facing)
-        return road is not None and _shared_road_length(to_xy(room, *frame), road) >= prog.entrance_frontage
-
-    def arrives_well(plan: _Found) -> bool:
-        """You step out of the car into the living room."""
-        cells = plan.cells
-        bay, living = (next((c for c in cells.values() if c.spec.type == kind), None) for kind in ("parking", "living"))
-        return bay is None or living is None or _wall_between(bay, living) >= MIN_DOOR_WALL_M
+    frame, prog, exact, coarse, faces_road, arrives_well = (
+        site.frame, site.prog, site.exact, site.coarse, site.faces_road, site.arrives_well,
+    )
 
     found: List[_Found] = []
     before: Optional[List[str]] = None

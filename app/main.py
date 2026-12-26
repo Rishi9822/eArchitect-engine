@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI
@@ -23,6 +24,7 @@ from .api.routes import v1_router, compat_router
 from fastapi.exceptions import RequestValidationError
 
 from .api.errors import EngineError, engine_error_handler, validation_error_handler
+from .layout.strategies import concept_pool
 
 # ─────────────────────────────────────────────
 # LOGGING
@@ -38,6 +40,13 @@ logger = logging.getLogger(__name__)
 # APPLICATION FACTORY
 # ─────────────────────────────────────────────
 
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    concept_pool.warm_up()
+    yield
+    concept_pool.shutdown()
+
+
 app = FastAPI(
     title=ENGINE_NAME,
     description=(
@@ -48,6 +57,7 @@ app = FastAPI(
         "NO frontend UI, NO material pricing, NO estimator logic."
     ),
     version=ENGINE_VERSION,
+    lifespan=_lifespan,
 )
 
 # ─────────────────────────────────────────────

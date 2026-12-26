@@ -98,10 +98,14 @@ from ..layout.constraints import (
 from ..layout.entrance import access_facing, generate_entrance
 from ..layout.doors import generate_doors, _matches
 from ..layout.alternatives import rearranged
+from ..layout.design_options import Drawing, describe_design, essentials, select_options
 from ..layout.ground import MIN_VISIBLE_CHANGE, ground_by_use, visible_change
 from ..layout.edit import EditError, movable_walls, read_plan
 from ..layout.furniture import furnish
 from ..layout.strategies.architect import _Program
+from ..layout.strategies.concept_pool import ConceptSearches
+from ..layout.strategies.concepts import CONCEPTS as CONCEPTS_IN_ORDER
+from ..layout.strategies.concepts import GARDEN_CONCEPTS, garden_need_m2
 from ..layout.strategies.plot_bsp import _Sizer
 from ..layout.vastu import vastu_report
 from ..layout.windows import generate_windows
@@ -1095,6 +1099,11 @@ def _process_single_candidate(
             "boundary": _poly_to_coords(footprint_poly),
             "area_sqm": round(footprint_poly.area, 4),
         }
+    if level == 0:                       # where the garden and the bedrooms are: what an option is chosen by
+        cand_obj["design"] = describe_design(
+            [(room_types[rid], poly) for rid, poly in room_polygons.items()] + [("passage", poly) for poly in corridor_polys],
+            inner_polygon, footprint_poly, access,
+        )
 
     # ── Furniture: proof that a bed, a car and the stair really fit ──
     t0 = time.perf_counter()
@@ -1224,6 +1233,12 @@ MAX_REARRANGED_SCORE_LOSS = 0.06 # an option may not be much worse than the plan
 SEARCH_TIME_LIMIT_S = 0.5 * REQUEST_TIMEOUT_S     # the search ends with the plans it has
 RETRY_TIME_LIMIT_S = 0.6 * REQUEST_TIMEOUT_S      # stop trying smaller programmes
 FINISH_TIME_LIMIT_S = 0.7 * REQUEST_TIMEOUT_S     # one sound layout is enough
+ALTERNATIVES_TIME_LIMIT_S = 0.35 * REQUEST_TIMEOUT_S  # with other ideas still to find: one fit plan of this kind is enough
+CONCEPT_TIME_LIMIT_S = SEARCH_TIME_LIMIT_S        # no design concept is started after this
+CONCEPT_SEARCH_LIMIT_S = 0.2 * REQUEST_TIMEOUT_S  # one concept search stops here, plan or no plan
+CONCEPT_FINISH_LIMIT_S = 0.75 * REQUEST_TIMEOUT_S # no plan of a concept is completed after this
+_PASSAGE_ALLOWANCE_M2 = 10.0     # land the passage takes, when judging whether a garden can fit at all
+_UPPER_FOOTPRINT_SHARE = 0.95    # of the best ground floor: what another idea needs to carry the same floor above
 RETRY_PLOT_BUDGET_S = 1.0       # the same for the plot-filling planner
 RETRY_PLANNING_BUDGET_S = 2.0   # planner effort per variation for each smaller programme
 
@@ -1360,6 +1375,105 @@ def _with_more_options(
             out.append(candidate)
             shown.append(use)
     return sorted(out, key=rank_value, reverse=True)
+
+
+# Warnings that hold for every option of a request, not only for the plan they were raised on.
+_REQUEST_NOTES = ("LIVING_DINING_COMBINED", "TWO_WHEELER_PARKING", "STAIRCASE_OMITTED", "PROGRAM_DEGRADED")
+
+
+def _carries_concept(concept: str, candidate: dict, land_m2: float) -> bool:
+    """Whether the finished plan shows what its concept promises; a label must never claim more."""
+    design = candidate["design"]
+    if concept == "wing":
+        return design["bedrooms"] == "wing"
+    return design["open_space"][f"{concept}_sqm"] >= 0.8 * garden_need_m2(land_m2)
+
+
+def _drawing(candidate: dict, land: Polygon, access: str) -> Drawing:
+    """A finished candidate as a drawing that can be compared with others."""
+    return Drawing([(r["type"], Polygon([(p["x"], p["y"]) for p in r["polygon"]])) for r in candidate["rooms"]], land, access)
+
+
+def _design_options(
+    ranked: List[dict],
+    others: List[dict],
+    wanted: int,
+    sources: Mapping[str, Tuple[dict, List[RoomSpec], dict]],
+    process: Callable[[dict, str, List[RoomSpec], dict], Optional[dict]],
+    inner_polygon: Polygon,
+    access: str,
+    entrance_width: float,
+    min_footprint_m2: float,
+    layout_id: str,
+    started: float,
+) -> List[dict]:
+    """The best plan followed by up to ``wanted - 1`` plans that offer something else.
+
+    The first of ``ranked`` is the recommendation and stays as it is.  Beside it the planner
+    is asked for other design concepts (a front garden, a sheltered garden, a bedroom wing ...)
+    with the same rooms.  Plans that differ from each other in no more than a swapped room or
+    a mirrored house are not offered twice.
+    """
+    first = ranked[0]
+    raw_first, specs, preferences = sources[first["id"]]
+    omitted = list(raw_first.get("omitted_optional_rooms", []))
+    programme = [sp for sp in specs if sp.id not in omitted]
+    notes = [w for w in first["validation"]["warnings"] if w.get("code") in _REQUEST_NOTES]
+    drawings: Dict[str, Drawing] = {}
+
+    def draw(candidate: dict) -> dict:
+        drawings[candidate["id"]] = _drawing(candidate, inner_polygon, access)
+        return candidate
+
+    draw(first)
+    pool = [draw(c) for c in [*ranked[1:], *(c for c in others if c["id"] not in {r["id"] for r in ranked})]]
+
+    if min_footprint_m2:                            # a floor above: an option needs about as much house as the best one
+        min_footprint_m2 = max(min_footprint_m2, _UPPER_FOOTPRINT_SHARE * (first.get("footprint") or {}).get("area_sqm", 0.0))
+
+    # Gardens need land that the rooms can do without.
+    spare = inner_polygon.area - sum(sp.min_area_sqm for sp in programme) - _PASSAGE_ALLOWANCE_M2
+    here = first["design"]["open_space"]["main"]
+    concepts = [] if time.perf_counter() - started > CONCEPT_TIME_LIMIT_S else [
+        concept for concept in CONCEPTS_IN_ORDER
+        if concept != here and not (concept in GARDEN_CONCEPTS and spare < garden_need_m2(inner_polygon.area))
+    ]
+    searches = ConceptSearches(concepts, {
+        "inner_polygon": inner_polygon, "specs": programme, "facing": access, "road_side": "front",
+        "entrance_width": entrance_width, "vastu": bool(preferences.get("vastu")), "min_footprint_m2": min_footprint_m2,
+        "spaciousness": raw_first.get("spaciousness") or preferences.get("spaciousness") or "standard",
+        "keeps": frozenset(essentials(first, kept=True)),
+    }, CONCEPT_SEARCH_LIMIT_S, started + CONCEPT_TIME_LIMIT_S)
+    offered = 0
+    for concept in concepts:
+        # finishing a plan takes a while too: a slow computer must still answer in time
+        if offered >= wanted - 1 or time.perf_counter() - started > CONCEPT_FINISH_LIMIT_S:
+            break
+        for number, raw in enumerate(searches.plans(concept), start=1):
+            candidate = process({**raw, "omitted_optional_rooms": omitted}, f"{layout_id}_{concept}{number}", specs, preferences)
+            if candidate is None or not candidate["validation"]["valid"] or _lacks_essentials(candidate):
+                continue
+            if _bay_opens_into_living(first) and not _bay_opens_into_living(candidate):
+                continue
+            if not _carries_concept(concept, candidate, inner_polygon.area):
+                continue
+            candidate["design"]["concept"] = concept
+            candidate["validation"]["warnings"] += [w for w in notes if w not in candidate["validation"]["warnings"]]
+            pool.append(draw(candidate))
+            if any(c["id"] == candidate["id"] for c in select_options(first, pool, wanted, drawings)):
+                offered += 1
+                break
+    searches.close()
+
+    chosen = select_options(first, pool, wanted, drawings)
+    if len(chosen) < wanted:                        # the same rooms arranged differently inside the same house
+        known = {c["id"] for c in [first, *pool]}
+        more = _with_more_options(
+            list(chosen), others, wanted + MAX_REARRANGED_TRIED, sources, process, inner_polygon, access, entrance_width,
+            started + FINISH_TIME_LIMIT_S,
+        )
+        chosen = select_options(first, [draw(c) for c in more if c["id"] not in known], wanted, drawings, chosen=chosen)
+    return [first, *sorted(chosen[1:], key=rank_value, reverse=True)]
 
 
 def _staircase_omitted_warning() -> dict:
@@ -1600,13 +1714,27 @@ def _with_upper_floors(
     ranked: List[dict], others: List[dict], wanted: int, upper: UpperRequest, process: Callable[..., Optional[dict]],
     inner_polygon: Polygon, access: str, entrance_width: float, vastu: bool, until: float,
 ) -> List[dict]:
-    """Put a first floor on the best ground floors that can carry one, best first."""
+    """Put a first floor on the best ground floors that can carry one, best first.
+
+    ``ranked`` are the chosen options; where one cannot carry a first floor, another ground floor
+    takes its place only if it is a real alternative to those already there.
+    """
     listed = {c["id"] for c in ranked}
     pool = [*ranked, *(c for c in sorted(others, key=rank_value, reverse=True) if c["id"] not in listed)]
     out: List[dict] = []
+    drawings: Dict[str, Drawing] = {}
+
+    def a_real_alternative(candidate: dict) -> bool:
+        for plan in (candidate, *out):
+            if plan["id"] not in drawings:
+                drawings[plan["id"]] = _drawing(plan, inner_polygon, access)
+        return len(select_options(out[0], [candidate], len(out) + 1, drawings, chosen=out)) > len(out)
+
     for candidate in pool:
         if len(out) >= wanted or (out and time.perf_counter() > until):
             break
+        if out and candidate["id"] not in listed and not a_real_alternative(candidate):
+            continue
         ground = GroundFloor.read(candidate, inner_polygon, access)
         if ground is None:
             continue
@@ -1782,8 +1910,13 @@ def generate_layout_response(
 
         t_proc = time.perf_counter()
         processed: List[dict] = []
+        wants_ideas = planner == PLOT_STRATEGY and request.candidate_count > 1 and not upper
         for idx, raw in enumerate(raw_candidates):
-            if time.perf_counter() - total_start > FINISH_TIME_LIMIT_S and _any_valid(processed):
+            elapsed = time.perf_counter() - total_start
+            if elapsed > FINISH_TIME_LIMIT_S and _any_valid(processed):
+                break
+            # On a slow computer the time is better spent on other ideas than on more plans like these.
+            if wants_ideas and elapsed > ALTERNATIVES_TIME_LIMIT_S and any(_can_be_recommended(c) for c in processed):
                 break
             candidate_id = f"{layout_id}_{'p' if planner == PLOT_STRATEGY else 'c'}{idx}"
             candidate = _process(raw, candidate_id, attempt_specs, attempt_prefs)
@@ -1799,6 +1932,12 @@ def generate_layout_response(
         """A valid layout exists, with the car bay if one was asked for."""
         valid = [c for c in items if c.get("validation", {}).get("valid", True)]
         return bool(valid) and (not preferences.get("parking") or any(c.get("parking") for c in valid))
+
+    def _can_be_recommended(candidate: dict) -> bool:
+        return (
+            _serves_request([candidate]) and not _lacks_essentials(candidate)
+            and (not preferences.get("parking") or _bay_opens_into_living(candidate))
+        )
 
     # The house should take the shape of the plot.  A rectangular house inside the plot is
     # only planned when no layout does (or none with the car bay); one or two layouts are
@@ -1965,11 +2104,19 @@ def generate_layout_response(
         ranked = rank_candidates(filling, target_count=request.candidate_count)
         if len(ranked) < request.candidate_count:
             t_more = time.perf_counter()
+            # an arrangement of the same house may score above the plan it comes from: then it is the one recommended
             ranked = _with_more_options(
                 ranked, filling, request.candidate_count, sources, _process, inner_polygon, access, float(entrance_config["width"]),
                 total_start + FINISH_TIME_LIMIT_S,
             )
             timings["rearranging_ms"] = (time.perf_counter() - t_more) * 1000
+        if request.candidate_count > 1:
+            t_more = time.perf_counter()
+            ranked = _design_options(
+                ranked, filling, request.candidate_count, sources, _process, inner_polygon, access, float(entrance_config["width"]),
+                upper.min_ground_area_m2 if upper else 0.0, layout_id, total_start,
+            )
+            timings["design_options_ms"] = (time.perf_counter() - t_more) * 1000
     else:
         ranked = rank_candidates(candidates_to_rank, target_count=request.candidate_count)
 
@@ -2008,8 +2155,8 @@ def generate_layout_response(
             "code": "FEWER_THAN_3_DISTINCT_VALID",
             "severity": "warning",
             "message": (
-                f"Only {len(ranked)} distinct layout(s) satisfied all audit checks "
-                f"({len(valid_candidates)} valid candidate(s) before de-duplication)."
+                f"Only {len(ranked)} clearly different layout(s) were found for this plot and these rooms "
+                f"({len(valid_candidates)} valid plan(s) looked at)."
             ),
         })
     for cand in ranked:

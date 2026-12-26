@@ -396,6 +396,23 @@ class VastuOutput(BaseModel):
     rules: List[VastuRuleOutput]
 
 
+class OpenSpaceOutput(BaseModel):
+    """Open land inside the buildable area, by where it lies as seen from the road."""
+    area_sqm: float
+    main: Literal["front", "back", "side", "court", "around", "none"]
+    front_sqm: float
+    back_sqm: float
+    side_sqm: float
+    court_sqm: float                       # shut off from the road by the house
+
+
+class DesignOutput(BaseModel):
+    """What sets an option apart, taken from the finished plan (ground floor only)."""
+    concept: Optional[Literal["front", "court", "side", "back", "wing"]] = None   # set when the plan was made for one
+    open_space: OpenSpaceOutput
+    bedrooms: Optional[Literal["wing", "split", "behind", "front", "mixed"]] = None   # in relation to the living room
+
+
 class CandidateLayout(BaseModel):
     """A single candidate layout with all data."""
     id: str
@@ -405,6 +422,7 @@ class CandidateLayout(BaseModel):
     # room-size range this plan was made with, and side spaces the planner added by itself
     spaciousness: str = "standard"
     added_rooms: List[str] = Field(default_factory=list)
+    design: Optional[DesignOutput] = None
     footprint: Optional[Dict[str, Any]] = None
     rooms: List[RoomOutput]
     walls: List[WallSegment]

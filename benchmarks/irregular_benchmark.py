@@ -15,6 +15,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import random
 import statistics
 import time
@@ -187,6 +188,8 @@ def main() -> None:
 
     todo = [c for c in cases(args.random_plots) if args.only in "/".join(c)]
     results: Dict[str, dict] = {}
+    # the cases already run side by side: no further processes inside each of them
+    os.environ.setdefault("ENGINE_CONCEPT_WORKERS", "0")
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         for name, row in pool.map(run_case, todo):
             results[name] = row

@@ -92,6 +92,10 @@ def _env_number(name: str, default: float, minimum: float) -> float:
 
 REQUEST_TIMEOUT_S: float = _env_number("ENGINE_REQUEST_TIMEOUT_S", 90.0, 1.0)
 MAX_CONCURRENT_LAYOUTS: int = int(_env_number("ENGINE_MAX_CONCURRENT", 4, 1))
+# Processes that search for the other design options side by side (each about 100 MB).
+# 0 or 1: one search after the other, in the server's own process.
+_CORES = os.cpu_count() or 1
+CONCEPT_WORKERS: int = int(_env_number("ENGINE_CONCEPT_WORKERS", min(3, _CORES - 1) if _CORES > 2 else 0, 0))
 
 # ─────────────────────────────────────────────
 # LOGGING
